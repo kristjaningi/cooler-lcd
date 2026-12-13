@@ -96,6 +96,8 @@ pub struct State {
     polled: bool,
     /// The player last seen playing, and when.
     played: Option<(String, Instant)>,
+    /// The last poll didn't find that player, and was passed over.
+    missed: bool,
     activity: Activity,
     worker: Option<Thread>,
     art_worker: Option<Thread>,
@@ -150,6 +152,22 @@ impl State {
         if self.activity == Activity::Suspended {
             return;
         }
+        // A player can fail to answer one poll (it's busy, or `busctl` times
+        // out). The one that was playing isn't given up for that: not for
+        // nothing, nor for another that has sat paused all along. If it
+        // has quit, the next poll says so again.
+        let held = self.present()
+            && !playback.as_ref().is_some_and(|p| {
+                p.playing
+                    || self
+                        .played
+                        .as_ref()
+                        .is_some_and(|(was, _)| *was == p.player)
+            });
+        if held && !std::mem::replace(&mut self.missed, true) {
+            return;
+        }
+        self.missed = false;
         self.desired = desired.filter(|_| self.activity == Activity::Visible);
         if let Some(p) = playback.as_ref().filter(|p| p.playing) {
             self.played = Some((p.player.clone(), Instant::now()));
@@ -575,6 +593,11 @@ mod tests {
         paused.player = "other-player".into();
         paused.playing = false;
         publish(&shared, Some(paused.clone()));
+        assert!(
+            shared.lock().unwrap().present(),
+            "one poll without it may just be a miss"
+        );
+        publish(&shared, Some(paused.clone()));
         assert!(!shared.lock().unwrap().present());
         // Pausing the one that was playing still keeps it a while.
         paused.playing = true;
@@ -582,6 +605,35 @@ mod tests {
         paused.playing = false;
         publish(&shared, Some(paused));
         assert!(shared.lock().unwrap().present());
+    }
+
+    #[test]
+    fn one_missed_poll_doesnt_drop_the_player() {
+        let shared = Shared::default();
+        shared.lock().unwrap().activity(true, false);
+        let title = |s: &Shared| {
+            let s = s.lock().unwrap();
+            s.playback.as_ref().map(|p| p.track.title.clone())
+        };
+        publish(&shared, Some(track("A", "https://example.test/a.jpg")));
+        publish(&shared, None);
+        assert!(shared.lock().unwrap().present());
+        assert_eq!(title(&shared).as_deref(), Some("A"));
+        // Back on the next poll, and a later miss is passed over again.
+        publish(&shared, Some(track("A", "https://example.test/a.jpg")));
+        publish(&shared, None);
+        assert!(shared.lock().unwrap().present());
+        // Two in a row and it's gone.
+        publish(&shared, None);
+        assert!(!shared.lock().unwrap().present());
+        assert_eq!(title(&shared), None);
+
+        // Another player starting to play is shown at once.
+        publish(&shared, Some(track("A", "https://example.test/a.jpg")));
+        let mut other = track("B", "https://example.test/b.jpg");
+        other.player = "other-player".into();
+        publish(&shared, Some(other));
+        assert_eq!(title(&shared).as_deref(), Some("B"));
     }
 
     fn track(title: &str, url: &str) -> Playback {
