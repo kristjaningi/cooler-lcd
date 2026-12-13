@@ -62,6 +62,17 @@ struct Latest {
 }
 
 impl Latest {
+    fn record_sample(&mut self, sample: Sample, now: Stamp) {
+        self.history.push_back(sample);
+        while self
+            .history
+            .front()
+            .is_some_and(|(t, ..)| now - *t > HISTORY)
+        {
+            self.history.pop_front();
+        }
+    }
+
     /// The readings to show. Nothing polls while nothing asks, so age alone
     /// means nothing: after time off screen these are the last ones until
     /// the new poll is in. They're unavailable only once a poll has gone
@@ -160,14 +171,7 @@ fn poll(shared: &Shared, read: impl FnOnce() -> Readings) {
     } else {
         Readings::default()
     };
-    l.history.push_back((sampled, r.cpu_temp, r.gpu_temp));
-    while l
-        .history
-        .front()
-        .is_some_and(|(t, ..)| stamp - *t > HISTORY)
-    {
-        l.history.pop_front();
-    }
+    l.record_sample((sampled, r.cpu_temp, r.gpu_temp), stamp);
     l.polled_at = Some(started);
     l.asked = None;
 }
@@ -326,6 +330,22 @@ fn find_cpu_temp() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn samples_from_before_a_long_sleep_are_dropped() {
+        let mut latest = Latest::default();
+        let first = Stamp::now();
+        let last = first + POLL;
+        latest.record_sample((first, Some(40.0), None), first);
+        latest.record_sample((last, Some(41.0), None), last);
+        assert_eq!(latest.history.len(), 2);
+
+        // Advance through suspend even if the machine has only just booted.
+        let wake = last + HISTORY + Duration::from_secs(1);
+        let sample = (wake, Some(50.0), None);
+        latest.record_sample(sample, wake);
+        assert_eq!(latest.history, [sample]);
+    }
 
     #[test]
     fn a_slow_completed_poll_does_not_make_its_old_sample_fresh() {
