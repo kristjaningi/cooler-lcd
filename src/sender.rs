@@ -6,43 +6,103 @@
 //! usage reload. This thread also owns the connection: it reconnects when the
 //! cooler is unplugged, a write fails, or the machine wakes from suspend.
 
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
+use crate::clock::Stamp;
 use crate::device::Panel;
 use crate::log::Log;
 
 /// The longest the panel goes without a frame.
 const KEEPALIVE: Duration = Duration::from_secs(1);
 const RETRY: Duration = Duration::from_secs(3);
-/// Wall clock running this far ahead of the monotonic clock means we slept;
+/// Boot time running this far ahead of the monotonic clock means we slept;
 /// the USB handle may be stale, so reconnect.
 const WAKE_GAP: Duration = Duration::from_secs(5);
 
 /// An overlay's first successfully transmitted frame, shared across all
 /// its redraws so replacing an unsent frame cannot lose its acknowledgement.
 #[derive(Clone, Default)]
-pub struct Receipt(Arc<OnceLock<Instant>>);
+pub struct Receipt(Arc<Mutex<Delivery>>);
 
-impl Receipt {
-    pub fn sent_at(&self) -> Option<Instant> {
-        self.0.get().copied()
-    }
-    pub fn mark_sent(&self) {
-        self.0.get_or_init(Instant::now);
+#[derive(Default)]
+struct Delivery {
+    sent_at: Option<Instant>,
+    reply: Option<mpsc::Sender<Result<String, String>>>,
+    sending: bool,
+    dismissed: bool,
+}
+
+impl Delivery {
+    fn notify(&mut self) {
+        let result = if self.sent_at.is_some() {
+            Ok(String::new())
+        } else if self.dismissed && !self.sending {
+            Err("content replaced or dismissed before it was shown".into())
+        } else {
+            return;
+        };
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(result);
+        }
     }
 }
 
+impl Receipt {
+    pub fn sent_at(&self) -> Option<Instant> {
+        self.0.lock().unwrap().sent_at
+    }
+
+    /// Registered before the overlay's first publish.
+    pub fn wait(&self, reply: mpsc::Sender<Result<String, String>>) {
+        self.0.lock().unwrap().reply = Some(reply);
+    }
+
+    pub fn dismiss(&self) {
+        let mut d = self.0.lock().unwrap();
+        d.dismissed = true;
+        d.notify();
+    }
+
+    /// One sender. Claim the write before releasing the lock so dismissal
+    /// either cancels it or leaves the answer to the USB completion.
+    fn begin(&self) -> bool {
+        let mut d = self.0.lock().unwrap();
+        if d.dismissed {
+            return false;
+        }
+        d.sending = true;
+        true
+    }
+
+    fn finish(&self, sent: bool) {
+        let mut d = self.0.lock().unwrap();
+        d.sending = false;
+        if sent {
+            d.sent_at.get_or_insert_with(Instant::now);
+        }
+        d.notify();
+    }
+
+    #[cfg(test)]
+    pub fn mark_sent(&self) {
+        self.finish(true);
+    }
+}
+
+#[derive(Clone)]
 struct Frame {
-    bytes: Vec<u8>,
+    bytes: Arc<[u8]>,
     receipt: Option<Receipt>,
 }
 
 #[derive(Default)]
 struct Slot {
     /// The latest frame (header + JPEG).
-    frame: Option<Arc<Frame>>,
+    frame: Option<Frame>,
+    /// Last successful USB write on this connection, for snapshots.
+    delivered: Option<Arc<[u8]>>,
     /// Published since the sender last picked it up.
     fresh: bool,
     connected: bool,
@@ -51,16 +111,19 @@ struct Slot {
 
 type Shared = Arc<(Mutex<Slot>, Condvar)>;
 
+#[derive(Clone, Default)]
 pub struct Sender {
     shared: Shared,
 }
 
 impl Sender {
-    pub fn spawn() -> Self {
-        let shared = Shared::default();
-        let s = shared.clone();
+    pub fn spawn(&self) {
+        let s = self.shared.clone();
         thread::spawn(move || run(&s));
-        Self { shared }
+    }
+
+    pub fn delivered(&self) -> Option<Arc<[u8]>> {
+        self.shared.0.lock().unwrap().delivered.clone()
     }
 
     /// Queues a frame only if the connection it was drawn for is still current.
@@ -70,10 +133,10 @@ impl Sender {
         if !slot.connected || slot.generation != connection {
             return false;
         }
-        slot.frame = Some(Arc::new(Frame {
-            bytes: frame.to_vec(),
+        slot.frame = Some(Frame {
+            bytes: frame.into(),
             receipt,
-        }));
+        });
         slot.fresh = true;
         wake.notify_one();
         true
@@ -100,35 +163,57 @@ fn run(shared: &Shared) {
         log.info(format!("connected to screen (PM={})", panel.pm));
         set_connected(shared, true);
 
-        let mut clocks = (SystemTime::now(), Instant::now());
+        let mut clocks = (Stamp::now(), Instant::now());
         loop {
             let frame = next_frame(shared);
 
-            let now = (SystemTime::now(), Instant::now());
-            let wall = now.0.duration_since(clocks.0).unwrap_or_default();
-            if wall.saturating_sub(now.1 - clocks.1) > WAKE_GAP {
+            let now = (Stamp::now(), Instant::now());
+            let boot = now.0 - clocks.0;
+            if boot.saturating_sub(now.1 - clocks.1) > WAKE_GAP {
                 log.info("woke from sleep; reconnecting".into());
                 break;
             }
             clocks = now;
 
-            if let Some(frame) = frame {
-                if let Err(e) = panel.send(&frame.bytes) {
-                    log.error(format!("{e:#}; reconnecting"));
-                    break;
-                }
-                if let Some(receipt) = &frame.receipt {
-                    receipt.mark_sent();
-                }
+            if let Some(frame) = frame
+                && let Err(e) = transmit(shared, frame, |bytes| panel.send(bytes))
+            {
+                log.error(format!("{e:#}; reconnecting"));
+                break;
             }
         }
         set_connected(shared, false);
     }
 }
 
+fn transmit(
+    shared: &Shared,
+    mut frame: Frame,
+    send: impl FnOnce(&[u8]) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    if frame.receipt.as_ref().is_some_and(|r| !r.begin()) {
+        // Keep the panel alive if rendering the replacement stalls. Only
+        // repeat bytes confirmed on this connection, never a canceled frame.
+        let Some(bytes) = shared.0.lock().unwrap().delivered.clone() else {
+            return Ok(());
+        };
+        frame = Frame {
+            bytes,
+            receipt: None,
+        };
+    }
+    let result = send(&frame.bytes);
+    // Publish the snapshot before waking a waiting client.
+    shared.0.lock().unwrap().delivered = result.is_ok().then_some(frame.bytes);
+    if let Some(receipt) = frame.receipt {
+        receipt.finish(result.is_ok());
+    }
+    result
+}
+
 /// Waits for a newly published frame, or `KEEPALIVE` at most, and returns
 /// the latest frame either way.
-fn next_frame(shared: &Shared) -> Option<Arc<Frame>> {
+fn next_frame(shared: &Shared) -> Option<Frame> {
     let (slot, wake) = &**shared;
     let mut slot = slot.lock().unwrap();
     if !slot.fresh {
@@ -142,6 +227,7 @@ fn set_connected(shared: &Shared, connected: bool) {
     let mut slot = shared.0.lock().unwrap();
     slot.connected = connected;
     slot.frame = None;
+    slot.delivered = None;
     slot.fresh = false;
     if connected {
         slot.generation += 1;
@@ -151,6 +237,46 @@ fn set_connected(shared: &Shared, connected: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dismissal_during_usb_waits_for_the_write_and_snapshots_follow_delivery() {
+        for succeeds in [false, true] {
+            let sender = Sender::default();
+            set_connected(&sender.shared, true);
+            let connection = sender.connection().unwrap();
+            assert!(sender.publish(connection, b"old", None));
+            let frame = next_frame(&sender.shared).unwrap();
+            assert!(sender.delivered().is_none());
+            transmit(&sender.shared, frame, |_| Ok(())).unwrap();
+
+            let receipt = Receipt::default();
+            let (tx, rx) = mpsc::channel();
+            receipt.wait(tx);
+            assert!(sender.publish(connection, b"new", Some(receipt.clone())));
+            let frame = next_frame(&sender.shared).unwrap();
+            let result = transmit(&sender.shared, frame.clone(), |_| {
+                receipt.dismiss();
+                assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+                assert_eq!(&*sender.delivered().unwrap(), b"old");
+                anyhow::ensure!(succeeds, "USB failed");
+                Ok(())
+            });
+            assert_eq!(result.is_ok(), succeeds);
+            assert_eq!(rx.try_recv().unwrap().is_ok(), succeeds);
+            assert_eq!(
+                sender.delivered().as_deref(),
+                succeeds.then_some(b"new".as_slice())
+            );
+            transmit(&sender.shared, frame, |bytes| {
+                assert!(succeeds);
+                assert_eq!(bytes, b"new");
+                Ok(())
+            })
+            .unwrap();
+            set_connected(&sender.shared, false);
+            assert!(sender.delivered().is_none());
+        }
+    }
 
     #[test]
     fn latest_redraw_keeps_the_same_delivery_receipt() {
@@ -163,7 +289,7 @@ mod tests {
         assert!(sender.publish(connection, b"first", Some(receipt.clone())));
         assert!(sender.publish(connection, b"redrawn", Some(receipt.clone())));
         let frame = next_frame(&sender.shared).unwrap();
-        assert_eq!(frame.bytes, b"redrawn");
+        assert_eq!(frame.bytes.as_ref(), b"redrawn");
         assert!(
             receipt.sent_at().is_none(),
             "publishing and selecting aren't delivery"
@@ -226,9 +352,12 @@ mod tests {
         assert!(!sender.publish(old_connection, b"old render", Some(dismissed.clone())));
         assert!(sender.publish(connection, b"current", None));
         assert!(!sender.publish(old_connection, b"late render", Some(dismissed.clone())));
-        assert_eq!(next_frame(&sender.shared).unwrap().bytes, b"current");
         assert_eq!(
-            next_frame(&sender.shared).unwrap().bytes,
+            next_frame(&sender.shared).unwrap().bytes.as_ref(),
+            b"current"
+        );
+        assert_eq!(
+            next_frame(&sender.shared).unwrap().bytes.as_ref(),
             b"current",
             "keepalive"
         );

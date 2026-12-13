@@ -26,7 +26,9 @@ pub struct Desktop {
 
 impl Desktop {
     pub fn spawn() -> Self {
-        let away = Arc::new(AtomicBool::new(false));
+        // Until Hyprland answers or is known to be absent, show only
+        // what a locked session may show, including on a first timeout.
+        let away = Arc::new(AtomicBool::new(true));
         let a = away.clone();
         thread::spawn(move || {
             let mut failing = false;
@@ -38,7 +40,7 @@ impl Desktop {
                 match &poll {
                     Poll::Failed(why) => {
                         if !std::mem::replace(&mut failing, true) {
-                            eprintln!("desktop: {why}; keeping the last away state");
+                            eprintln!("desktop: {why}; keeping the current display state");
                         }
                     }
                     Poll::Answer(_) | Poll::Gone => {
@@ -206,7 +208,10 @@ mod tests {
         assert!(away, "still locked after any number of failed polls");
         assert!(!next(away, Poll::Answer(false)));
         assert!(!next(away, Poll::Gone), "Hyprland exited");
-        assert!(!next(false, failed()), "never locked, never away");
+        assert!(
+            !next(false, failed()),
+            "stay active after an unlocked answer"
+        );
     }
 
     #[test]

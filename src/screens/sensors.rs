@@ -56,9 +56,10 @@ struct Latest {
     readings: Readings,
     history: VecDeque<Sample>,
     /// When the last completed poll began; none before the first completes.
-    polled_at: Option<Instant>,
+    /// The second clock lets us distinguish ordinary idle time from suspend.
+    polled_at: Option<(Stamp, Instant)>,
     /// When the poll that hasn't finished was asked for.
-    asked: Option<Instant>,
+    asked: Option<Stamp>,
 }
 
 impl Latest {
@@ -75,10 +76,12 @@ impl Latest {
 
     /// The readings to show. Nothing polls while nothing asks, so age alone
     /// means nothing: after time off screen these are the last ones until
-    /// the new poll is in. They're unavailable only once a poll has gone
-    /// unanswered for `STALE`.
-    fn shown(&self) -> Readings {
-        if self.asked.is_some_and(|t| t.elapsed() >= STALE) {
+    /// the new poll is in. Discard them after a long sleep or a stalled poll.
+    fn shown(&self, now: Stamp) -> Readings {
+        let slept = self
+            .polled_at
+            .is_some_and(|(boot, awake)| (now - boot).saturating_sub(awake.elapsed()) >= STALE);
+        if slept || self.asked.is_some_and(|t| now - t >= STALE) {
             Readings::default()
         } else {
             self.readings
@@ -97,7 +100,7 @@ impl Sensors {
     /// has something to show.
     pub fn new() -> Self {
         let shared = Shared::default();
-        shared.0.lock().unwrap().asked = Some(Instant::now());
+        shared.0.lock().unwrap().asked = Some(Stamp::now());
         let s = shared.clone();
         thread::spawn(move || run(&s));
         Self { shared }
@@ -110,8 +113,8 @@ impl Sensors {
         // One lock throughout, so a poll finishing now can't vouch for the
         // sample before it.
         let l = self.latest();
-        if l.polled_at.is_some_and(|t| t.elapsed() < STALE) {
-            let r = l.shown();
+        if l.polled_at.is_some_and(|(t, _)| t.elapsed() < STALE) {
+            let r = l.shown(Stamp::now());
             (r.cpu_temp, r.gpu_temp)
         } else {
             (None, None)
@@ -120,15 +123,15 @@ impl Sensors {
 
     /// The latest readings, starting a fresh poll if they're `POLL` old.
     pub fn readings(&mut self) -> Readings {
-        self.latest().shown()
+        self.latest().shown(Stamp::now())
     }
 
     /// What the polling thread left, having asked for a fresh poll if due.
     fn latest(&self) -> MutexGuard<'_, Latest> {
         let (latest, wake) = &*self.shared;
         let mut l = latest.lock().unwrap();
-        if l.asked.is_none() && l.polled_at.is_none_or(|t| t.elapsed() >= POLL) {
-            l.asked = Some(Instant::now());
+        if l.asked.is_none() && l.polled_at.is_none_or(|(t, _)| t.elapsed() >= POLL) {
+            l.asked = Some(Stamp::now());
             wake.notify_one();
         }
         l
@@ -161,18 +164,18 @@ fn run(shared: &Shared) {
 
 fn poll(shared: &Shared, read: impl FnOnce() -> Readings) {
     // A slow driver mustn't make readings collected earlier look fresh.
-    let (started, sampled) = (Instant::now(), Stamp::now());
+    let sampled = (Stamp::now(), Instant::now());
     let r = read();
-    let (now, stamp) = (Instant::now(), Stamp::now());
+    let stamp = Stamp::now();
     let mut l = shared.0.lock().unwrap();
     // It's still history, but too old by now to show as the latest.
-    l.readings = if now.duration_since(started) < STALE {
+    l.readings = if stamp - sampled.0 < STALE {
         r
     } else {
         Readings::default()
     };
-    l.record_sample((sampled, r.cpu_temp, r.gpu_temp), stamp);
-    l.polled_at = Some(started);
+    l.record_sample((sampled.0, r.cpu_temp, r.gpu_temp), stamp);
+    l.polled_at = Some(sampled);
     l.asked = None;
 }
 
@@ -342,6 +345,13 @@ mod tests {
 
         // Advance through suspend even if the machine has only just booted.
         let wake = last + HISTORY + Duration::from_secs(1);
+        latest.polled_at = Some((last, Instant::now()));
+        latest.readings.cpu_temp = Some(90.0);
+        assert_eq!(
+            latest.shown(wake),
+            Readings::default(),
+            "hide pre-sleep gauges"
+        );
         let sample = (wake, Some(50.0), None);
         latest.record_sample(sample, wake);
         assert_eq!(latest.history, [sample]);
@@ -396,7 +406,9 @@ mod tests {
             // Nothing has asked for a while: the desktop was away, say.
             let mut l = shared.0.lock().unwrap();
             l.readings = hot;
-            l.polled_at = Some(Instant::now() - STALE * 10);
+            l.polled_at = Stamp::now()
+                .checked_sub(STALE)
+                .map(|t| (t, Instant::now() - STALE));
         }
         assert_eq!(sensors.temps(), (None, None), "too old to alert on");
         assert!(shared.0.lock().unwrap().asked.is_some(), "asks for a poll");
@@ -431,16 +443,20 @@ mod tests {
         {
             let mut l = shared.0.lock().unwrap();
             l.readings = readings;
-            l.polled_at = Some(Instant::now());
+            l.polled_at = Some((Stamp::now(), Instant::now()));
             l.asked = None;
         }
         assert_eq!(sensors.readings(), readings);
         {
             let mut l = shared.0.lock().unwrap();
-            l.polled_at = Some(Instant::now() - STALE);
-            l.asked = Some(Instant::now() - STALE); // A driver call hasn't returned.
+            l.polled_at = Stamp::now()
+                .checked_sub(STALE)
+                .map(|t| (t, Instant::now() - STALE));
+            // Simulate the timeout even within the first 15 s of boot.
+            let asked = Stamp::now();
+            l.asked = Some(asked);
+            assert_eq!(l.shown(asked + STALE), Readings::default());
         }
-        assert_eq!(sensors.readings(), Readings::default());
         assert_eq!(
             sensors.temps(),
             (None, None),
@@ -452,7 +468,7 @@ mod tests {
         );
         {
             let mut l = shared.0.lock().unwrap();
-            l.polled_at = Some(Instant::now());
+            l.polled_at = Some((Stamp::now(), Instant::now()));
             l.asked = None;
         }
         assert_eq!(

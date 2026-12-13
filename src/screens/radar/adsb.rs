@@ -9,7 +9,7 @@
 
 use std::sync::{Arc, Mutex};
 use std::thread::{self, Thread};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
@@ -73,7 +73,7 @@ pub struct State {
     /// When the last fetch succeeded.
     pub fetched_at: Option<Stamp>,
     /// Last time the radar was drawn; fetching pauses when this gets old.
-    wanted_at: Option<Instant>,
+    wanted_at: Option<Stamp>,
     /// The fetching thread, to wake when it's paused and wanted again.
     worker: Option<Thread>,
 }
@@ -81,10 +81,14 @@ pub struct State {
 impl State {
     pub fn want(&mut self) {
         let paused = !self.wanted();
-        self.wanted_at = Some(Instant::now());
+        self.wanted_at = Some(Stamp::now());
         if paused && let Some(worker) = &self.worker {
             worker.unpark();
         }
+    }
+
+    pub fn pause(&mut self) {
+        self.wanted_at = None;
     }
 
     fn wanted(&self) -> bool {
@@ -324,6 +328,7 @@ fn parse(body: &str, now: Stamp) -> Result<Vec<Aircraft>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn wanting_the_feed_wakes_its_thread() {
