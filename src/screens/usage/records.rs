@@ -158,13 +158,23 @@ impl Records {
 
     /// A takeover condition for each limit that's nearly spent.
     pub fn alerts(&mut self, now: DateTime<Utc>) -> Vec<String> {
+        self.spent(now, false)
+    }
+
+    /// The same for limits the last refresh couldn't update. Those are
+    /// shown, dimmed, and don't take over; but a limit over the line stays
+    /// there until it resets, so one failed refresh mustn't drop a
+    /// condition already seen, to raise it again as new when a refresh
+    /// works.
+    pub fn kept_alerts(&mut self, now: DateTime<Utc>) -> Vec<String> {
+        self.spent(now, true)
+    }
+
+    fn spent(&mut self, now: DateTime<Utc>, flagged_stale: bool) -> Vec<String> {
         self.agents()
             .iter()
-            // Old numbers are shown, dimmed, but don't take over. Old by
-            // age, not by the flag: a limit over the line stays there until
-            // it resets, so one failed refresh flagging the limits stale
-            // mustn't drop the alert, to raise it again as new when a
-            // refresh works.
+            .filter(|a| a.limits_stale == flagged_stale)
+            // Nor do limits too old to go by count, flagged or not.
             .filter(|a| match a.age(now) {
                 Some(age) => age <= STALE,
                 // Flagged, with no saying when they were fetched.
@@ -612,17 +622,19 @@ mod tests {
         };
         let alerts = records.alerts(now);
         assert_eq!(alerts.len(), 1);
+        assert!(records.kept_alerts(now).is_empty());
         // The next refresh fails: the same limits, flagged stale.
         records.agents[0].limits_stale = true;
         let later = now + chrono::Duration::minutes(15);
-        assert_eq!(records.alerts(later), alerts, "nothing new to take over");
+        assert!(records.alerts(later).is_empty(), "nothing to take over for");
+        assert_eq!(records.kept_alerts(later), alerts, "but the same condition");
         assert!(
             records.agents[0].stale_age(later).is_some(),
             "though dimmed"
         );
         // Refreshes keep failing until the limits are too old to go by.
         let old = now + chrono::Duration::minutes(46);
-        assert!(records.alerts(old).is_empty());
+        assert!(records.kept_alerts(old).is_empty());
         records.agents[0].limits_stale = false;
         assert!(records.alerts(old).is_empty(), "flagged or not");
         // Flagged with no fetch time, they could be any age.
@@ -630,6 +642,7 @@ mod tests {
         assert_eq!(records.alerts(old).len(), 1, "nothing against them");
         records.agents[0].limits_stale = true;
         assert!(records.alerts(old).is_empty());
+        assert!(records.kept_alerts(old).is_empty());
     }
 
     #[test]

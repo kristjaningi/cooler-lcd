@@ -725,6 +725,11 @@ impl Carousel {
                     }
                 }
             }
+            for alert in screen.kept_alerts(local) {
+                if let Some(at) = seen.get_mut(&alert) {
+                    *at = now;
+                }
+            }
         }
     }
 
@@ -805,7 +810,13 @@ impl Carousel {
         let i = self.find(name)?;
         self.on[i] = true;
         let now = Instant::now();
-        for alert in self.screens[i].1.alerts(Local::now()) {
+        let screen = &mut self.screens[i].1;
+        let local = Local::now();
+        for alert in screen
+            .alerts(local)
+            .into_iter()
+            .chain(screen.kept_alerts(local))
+        {
             self.seen[i].insert(alert, now);
         }
         // Discovery stays on the worker; a slow player mustn't block commands.
@@ -961,6 +972,23 @@ mod tests {
         fn draw(&self, _px: &mut Pixmap, _theme: &Theme) {}
         fn alerts(&mut self, _now: chrono::DateTime<Local>) -> Vec<String> {
             self.0.borrow().clone()
+        }
+    }
+
+    /// A screen with one condition, known for sure only while the test
+    /// says so.
+    struct Unsure(Rc<Cell<bool>>);
+
+    impl Screen for Unsure {
+        fn update(&mut self, _now: chrono::DateTime<Local>) -> bool {
+            false
+        }
+        fn draw(&self, _px: &mut Pixmap, _theme: &Theme) {}
+        fn alerts(&mut self, _now: chrono::DateTime<Local>) -> Vec<String> {
+            Vec::from_iter(self.0.get().then(|| "limit over 90%".into()))
+        }
+        fn kept_alerts(&mut self, _now: chrono::DateTime<Local>) -> Vec<String> {
+            Vec::from_iter((!self.0.get()).then(|| "limit over 90%".into()))
         }
     }
 
@@ -1439,6 +1467,37 @@ mod tests {
         c.command(Command::Next).unwrap();
         assert!(outcome.recv().unwrap().unwrap_err().contains("dismissed"));
         assert!(receipt.sent_at().is_none());
+    }
+
+    #[test]
+    fn a_kept_alert_stays_seen_but_doesnt_take_over() {
+        let sure = Rc::new(Cell::new(false));
+        let screens: Vec<(String, Box<dyn Screen>)> = vec![
+            ("s0".into(), Box::new(Fake(Rc::default()))),
+            ("s1".into(), Box::new(Unsure(Rc::clone(&sure)))),
+        ];
+        let mut c = Carousel::with_screens(screens, Duration::from_secs(60));
+        assert!(
+            !tick(&mut c),
+            "not known for sure: nothing to take over for"
+        );
+        assert!(c.seen[1].is_empty());
+        sure.set(true);
+        assert!(tick(&mut c));
+        assert_eq!(c.index, 1);
+
+        // Unsure for longer than it takes to forget a condition: still the
+        // same one when it's sure again.
+        sure.set(false);
+        let nearly_forgotten = Instant::now()
+            .checked_sub(REARM - Duration::from_secs(1))
+            .unwrap();
+        *c.seen[1].get_mut("limit over 90%").unwrap() = nearly_forgotten;
+        tick(&mut c);
+        assert!(c.seen[1]["limit over 90%"] > nearly_forgotten);
+        sure.set(true);
+        tick(&mut c);
+        assert!(c.pending.is_empty(), "no second takeover");
     }
 
     #[test]

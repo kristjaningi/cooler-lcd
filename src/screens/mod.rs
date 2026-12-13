@@ -62,6 +62,14 @@ pub trait Screen {
         Vec::new()
     }
 
+    /// Conditions that were so when last known, with no telling whether
+    /// they still are. They count as seen, so one the carousel took over
+    /// for doesn't again when it's confirmed, but they don't take over
+    /// themselves.
+    fn kept_alerts(&mut self, _now: DateTime<Local>) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Whether the screen has anything to show. One that doesn't is
     /// skipped by the rotation (though `show` still brings it up), and
     /// doesn't take over. Asked on every frame, so keep it cheap.

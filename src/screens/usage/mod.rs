@@ -62,7 +62,8 @@ struct Hero {
     pace: Option<u32>,
     /// "1h 2m", "Reset", or empty without a reset time.
     left: String,
-    /// "Updated 1h ago" when the record is stale.
+    /// "Updated 1h ago" when the record is stale, or "Update failed" when
+    /// it doesn't say how old its limits are.
     stale: Option<String>,
 }
 
@@ -131,6 +132,10 @@ impl Screen for Usage {
 
     fn alerts(&mut self, now: DateTime<Local>) -> Vec<String> {
         self.records.alerts(now.with_timezone(&Utc))
+    }
+
+    fn kept_alerts(&mut self, now: DateTime<Local>) -> Vec<String> {
+        self.records.kept_alerts(now.with_timezone(&Utc))
     }
 
     fn draw(&self, px: &mut Pixmap, theme: &Theme) {
@@ -276,7 +281,10 @@ fn layout(agents: &[&Agent], now: DateTime<Utc>) -> Content {
                 percent: r.percent,
                 pace: r.elapsed.map(|e| (e * PACE_STEPS).round() as u32),
                 left: r.left,
-                stale: stale.map(|age| format!("Updated {} ago", short_duration(age))),
+                stale: stale.map(|age| match agent.fetched_at {
+                    Some(_) => format!("Updated {} ago", short_duration(age)),
+                    None => "Update failed".into(),
+                }),
             });
             content.details = agent
                 .limits
@@ -488,10 +496,10 @@ fn draw_hero(px: &mut Pixmap, theme: &Theme, h: &Hero) {
     );
     // The time left, or the record's age when it can't be trusted.
     let (caption, value, color) = match &h.stale {
-        Some(note) => {
-            let age = note.trim_start_matches("Updated ").trim_end_matches(" ago");
-            ("updated", format!("{age} ago"), theme.yellow)
-        }
+        Some(note) => match note.strip_prefix("Updated ") {
+            Some(age) => ("updated", age.to_string(), theme.yellow),
+            None => ("update", "failed".into(), theme.yellow),
+        },
         None if h.left == "Reset" => ("window", "reset".into(), theme.foreground),
         None => ("resets in", h.left.clone(), theme.foreground),
     };
@@ -809,6 +817,19 @@ mod tests {
         // though two nearly spent ones still hold.
         assert_eq!(first(&pair(0.85, 0.92), Some(&claude(85))), "codex");
         assert_eq!(first(&pair(0.91, 0.99), Some(&claude(91))), "claude");
+    }
+
+    #[test]
+    fn stale_limits_show_their_age_if_they_have_one() {
+        let now = Utc::now();
+        let mut claude = agent("claude", vec![limit("Session", 0.5, now)]);
+        claude.limits_stale = true;
+        let note = |a: &Agent| layout(&[a], now).hero.unwrap().stale;
+        assert_eq!(note(&claude).as_deref(), Some("Update failed"));
+        claude.fetched_at = Some(now - chrono::Duration::minutes(20));
+        assert_eq!(note(&claude).as_deref(), Some("Updated 20m ago"));
+        claude.limits_stale = false;
+        assert_eq!(note(&claude), None);
     }
 
     #[test]
