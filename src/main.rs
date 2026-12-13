@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow, bail};
 use chrono::{DateTime, Local, TimeDelta};
 
+use clock::Stamp;
 use config::Config;
 use control::{Command, Request};
 use desktop::Desktop;
@@ -175,7 +176,8 @@ fn main() -> Result<()> {
     // Before the sender, so a second instance exits instead of lying in
     // wait for the panel. Without a socket the service still runs, holding
     // on to the lock all the same.
-    let (_lock, requests) = match control::start() {
+    let sender = Sender::default();
+    let (_lock, requests) = match control::start(sender.clone()) {
         Err(e) if e.is::<control::AlreadyRunning>() => return Err(e),
         Err(e) => (None, Err(e)),
         Ok((lock, requests)) => (Some(lock), requests),
@@ -183,7 +185,7 @@ fn main() -> Result<()> {
     let requests = requests
         .inspect_err(|e| log.error(format!("control socket: {e:#}")))
         .ok();
-    let sender = Sender::spawn();
+    sender.spawn();
     let desktop = Desktop::spawn();
     let mut away_screen = screens::away();
     let mut was_away = false;
@@ -209,23 +211,24 @@ fn main() -> Result<()> {
 
         let queued = requests.iter().flat_map(|r| r.try_iter());
         for request in woken.take().into_iter().chain(queued) {
-            dirty |= handle_request(
-                &mut carousel,
-                &mut night,
-                request,
-                desktop.away(),
-                renderer.frame(),
-            );
+            dirty |= handle_request(&mut carousel, &mut night, request, desktop.away());
         }
 
         // Nothing to draw for until the sender has a panel; redraw once it does.
         let Some(connection) = sender.connection() else {
             carousel.activity(false);
+            shown_connection = None;
             dirty = true;
             woken = idle(requests.as_ref(), OFFLINE_TICK);
             continue;
         };
-        dirty |= shown_connection != Some(connection);
+        if shown_connection != Some(connection) {
+            // A quick reconnect can skip the offline branch between ticks.
+            if shown_connection.take().is_some() {
+                carousel.activity(false);
+            }
+            dirty = true;
+        }
 
         // Follow Omarchy theme and font switches. The theme directory is
         // briefly missing while Omarchy swaps it in, so ignore that state.
@@ -387,7 +390,6 @@ fn handle_request(
     night: &mut Night,
     request: Request,
     away: bool,
-    frame: &[u8],
 ) -> bool {
     let Request {
         command,
@@ -410,8 +412,11 @@ fn handle_request(
     );
     let wait = matches!(&command, Command::Content(c) if c.wait);
     let outcome = match command {
-        Command::Snapshot(path) => snapshot(frame, &path),
-        Command::Night(mode) => Ok(night.command(mode, Local::now())),
+        Command::Night(mode) => {
+            let _ = reply.send(Ok(night.command(mode, Local::now())));
+            // The day/night transition itself invalidates the frame.
+            return false;
+        }
         Command::Next if carousel.flashing() || carousel.timer_up() => {
             carousel.command(Command::Next)
         }
@@ -427,7 +432,7 @@ fn handle_request(
         carousel.overlay_order = carousel.overlay_order.max(order);
     }
     if wait && changed {
-        carousel.flash.as_mut().unwrap().reply = Some(reply);
+        carousel.flash.as_ref().unwrap().receipt.wait(reply);
     } else {
         let _ = reply.send(outcome);
     }
@@ -442,10 +447,9 @@ fn snapshot(frame: &[u8], path: &std::path::Path) -> Result<String, String> {
     Ok(format!("wrote {}", path.display()))
 }
 
-/// Writes `bytes` to `path`, a new or regular file, without blocking: this
-/// runs on the frame loop, where a named pipe with no reader would freeze
-/// the panel. Opening a device can have side effects, so check before
-/// opening too (as `picture::load` does).
+/// Only write to new or regular files. A named pipe could tie up a
+/// connection slot. Opening a device can have side effects, so check
+/// before opening too (as `picture::load` does).
 fn write_regular(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind, Write};
     use std::os::unix::fs::OpenOptionsExt;
@@ -493,12 +497,13 @@ struct Carousel {
     on: Vec<bool>,
     /// Each screen's alert conditions and when each was last seen, to spot
     /// new ones.
-    seen: Vec<HashMap<String, Instant>>,
-    /// Screens with new alerts waiting for their turn, oldest first.
-    pending: VecDeque<usize>,
+    seen: Vec<HashMap<String, Stamp>>,
+    /// Waiting alerts, oldest first. A new condition cannot inherit the
+    /// place of a cleared one on the same screen.
+    pending: VecDeque<(usize, String)>,
     /// Whether the current screen is up because of an alert.
     taken_over: bool,
-    checked_at: Option<Instant>,
+    checked_at: Option<Stamp>,
     index: usize,
     shown_at: Instant,
     rotate: Duration,
@@ -511,7 +516,6 @@ struct Overlay {
     duration: Option<Duration>,
     drawn_at: Option<Instant>,
     receipt: Receipt,
-    reply: Option<std::sync::mpsc::Sender<Result<String, String>>>,
 }
 
 impl Overlay {
@@ -530,21 +534,13 @@ impl Overlay {
             duration,
             drawn_at: None,
             receipt: Receipt::default(),
-            reply: None,
         }
     }
 }
 
 impl Drop for Overlay {
     fn drop(&mut self) {
-        if let Some(reply) = self.reply.take() {
-            let outcome = if self.receipt.sent_at().is_some() {
-                Ok(String::new())
-            } else {
-                Err("content replaced or dismissed before it was shown".into())
-            };
-            let _ = reply.send(outcome);
-        }
+        self.receipt.dismiss();
     }
 }
 
@@ -649,7 +645,7 @@ impl Carousel {
             // Alerts under pushed content are still noticed, and take
             // their turn once it's down.
             if self.screens.len() >= 2 && self.timer.is_none() {
-                self.check_alerts(log);
+                self.check_alerts();
             }
             return self.expire_flash();
         }
@@ -657,13 +653,29 @@ impl Carousel {
         if self.screens.len() < 2 || self.timer.is_some() {
             return false;
         }
-        self.check_alerts(log);
+        self.check_alerts();
         let due = self.shown_at.elapsed() >= self.rotate;
         // A takeover cuts in right away, unless another one is still
         // having its turn.
-        if (!self.taken_over || due)
-            && let Some(i) = self.pending.pop_front()
+        while (!self.taken_over || due)
+            && let Some((i, trigger)) = self.pending.pop_front()
         {
+            // A turn can wait behind an overlay for hours. Confirm the
+            // trigger again, then serve all current alerts in one turn.
+            let (name, screen) = &mut self.screens[i];
+            if self.seen[i].contains_key(&trigger) || !screen.present() {
+                continue;
+            }
+            let alerts = screen.alerts(Local::now());
+            if !alerts.contains(&trigger) {
+                continue;
+            }
+            self.pending.retain(|(index, _)| *index != i);
+            for alert in alerts {
+                if self.seen[i].insert(alert.clone(), Stamp::now()).is_none() {
+                    log.info(format!("{name}: {alert}"));
+                }
+            }
             let switched = i != self.index;
             self.index = i;
             self.shown_at = Instant::now();
@@ -705,23 +717,29 @@ impl Carousel {
 
     /// Asks every screen for its alerts, at most once per `ALERT_CHECK`, and
     /// queues the screens that have a condition not seen within `REARM`.
-    fn check_alerts(&mut self, log: &mut Log) {
+    fn check_alerts(&mut self) {
         if self.checked_at.is_some_and(|t| t.elapsed() < ALERT_CHECK) {
             return;
         }
-        let now = Instant::now();
+        let now = Stamp::now();
         self.checked_at = Some(now);
         let local = Local::now();
-        for (i, ((name, screen), seen)) in self.screens.iter_mut().zip(&mut self.seen).enumerate() {
-            seen.retain(|_, at| now.duration_since(*at) < REARM);
+        for (i, ((_, screen), seen)) in self.screens.iter_mut().zip(&mut self.seen).enumerate() {
+            seen.retain(|_, at| now - *at < REARM);
             if !self.on[i] || !screen.present() {
+                self.pending.retain(|(index, _)| *index != i);
                 continue;
             }
-            for alert in screen.alerts(local) {
-                if seen.insert(alert.clone(), now).is_none() {
-                    log.info(format!("{name}: {alert}"));
-                    if !self.pending.contains(&i) {
-                        self.pending.push_back(i);
+            let alerts = screen.alerts(local);
+            self.pending
+                .retain(|(index, alert)| *index != i || alerts.contains(alert));
+            for alert in alerts {
+                if let Some(at) = seen.get_mut(&alert) {
+                    *at = now;
+                } else {
+                    let entry = (i, alert);
+                    if !self.pending.contains(&entry) {
+                        self.pending.push_back(entry);
                     }
                 }
             }
@@ -770,7 +788,9 @@ impl Carousel {
                 };
                 self.flash = Some(Overlay::new(content.screen(), duration));
             }
-            Command::Snapshot(_) => return Err("snapshots are taken by the frame loop".into()),
+            Command::Snapshot(_) => {
+                return Err("snapshots are taken by the connection thread".into());
+            }
             Command::Night(_) => return Err("night mode is the frame loop's".into()),
             Command::Timer(length) => {
                 let ends = Local::now() + TimeDelta::from_std(length).map_err(|e| e.to_string())?;
@@ -809,18 +829,12 @@ impl Carousel {
     fn turn_on(&mut self, name: &str) -> Result<String, String> {
         let i = self.find(name)?;
         self.on[i] = true;
-        let now = Instant::now();
+        let now = Stamp::now();
         let screen = &mut self.screens[i].1;
-        let local = Local::now();
-        for alert in screen
-            .alerts(local)
-            .into_iter()
-            .chain(screen.kept_alerts(local))
-        {
+        for alert in screen.alerts(Local::now()) {
             self.seen[i].insert(alert, now);
         }
         // Discovery stays on the worker; a slow player mustn't block commands.
-        let screen = &mut self.screens[i].1;
         if !screen.present() {
             screen.activity(true, false);
             return Ok(format!("{name} on, shown once it has something to show"));
@@ -843,7 +857,7 @@ impl Carousel {
             ));
         }
         self.on[i] = false;
-        self.pending.retain(|&p| p != i);
+        self.pending.retain(|(index, _)| *index != i);
         if self.index == i {
             self.index = self.next_on(i);
             self.taken_over = false;
@@ -913,9 +927,6 @@ impl Carousel {
             && let Some(at) = flash.receipt.sent_at()
         {
             flash.drawn_at = Some(at);
-            if let Some(reply) = flash.reply.take() {
-                let _ = reply.send(Ok(String::new()));
-            }
         }
     }
 
@@ -1437,7 +1448,7 @@ mod tests {
             expires: None,
             order: 0,
         };
-        assert!(handle_request(&mut c, &mut night(), request, true, &[]));
+        assert!(handle_request(&mut c, &mut night(), request, true));
         assert!(outcome.recv().unwrap().is_ok());
         assert!(!c.flashing());
         assert!(
@@ -1459,11 +1470,11 @@ mod tests {
             expires: Some(Instant::now() - Duration::from_secs(1)),
             order: 0,
         };
-        assert!(!handle_request(&mut c, &mut night(), request, false, &[]));
+        assert!(!handle_request(&mut c, &mut night(), request, false));
         assert!(outcome.recv().is_err());
         assert!(c.flashing());
         let (reply, outcome) = std::sync::mpsc::channel();
-        c.flash.as_mut().unwrap().reply = Some(reply);
+        receipt.wait(reply);
         c.command(Command::Next).unwrap();
         assert!(outcome.recv().unwrap().unwrap_err().contains("dismissed"));
         assert!(receipt.sent_at().is_none());
@@ -1489,15 +1500,58 @@ mod tests {
         // Unsure for longer than it takes to forget a condition: still the
         // same one when it's sure again.
         sure.set(false);
-        let nearly_forgotten = Instant::now()
+        let now = Stamp::now();
+        let nearly_forgotten = now
             .checked_sub(REARM - Duration::from_secs(1))
-            .unwrap();
+            .or_else(|| now.checked_sub(Duration::from_millis(1)))
+            .unwrap_or(now);
         *c.seen[1].get_mut("limit over 90%").unwrap() = nearly_forgotten;
         tick(&mut c);
         assert!(c.seen[1]["limit over 90%"] > nearly_forgotten);
         sure.set(true);
         tick(&mut c);
         assert!(c.pending.is_empty(), "no second takeover");
+    }
+
+    #[test]
+    fn a_stale_limit_neither_takes_over_nor_hides_its_first_confirmation() {
+        for queued in [false, true] {
+            let (mut c, _) = carousel(2);
+            let sure = Rc::new(Cell::new(queued));
+            c.screens[1].1 = Box::new(Unsure(Rc::clone(&sure)));
+            if queued {
+                c.command(content(content::Lifetime::UntilNext)).unwrap();
+                tick(&mut c);
+                assert_eq!(c.pending, [(1, "limit over 90%".into())]);
+                sure.set(false);
+            } else {
+                c.turn_off("s1").unwrap();
+                c.turn_on("s1").unwrap();
+            }
+            c.command(Command::Next).unwrap();
+            assert!(!tick(&mut c));
+            assert_eq!(c.index, 0);
+            sure.set(true);
+            assert!(tick(&mut c));
+            assert_eq!(c.index, 1);
+        }
+    }
+
+    #[test]
+    fn a_new_alert_cannot_inherit_a_cleared_alerts_place() {
+        let (mut c, alerts) = carousel(3);
+        c.command(content(content::Lifetime::UntilNext)).unwrap();
+        alerts[1].replace(vec!["flight A".into()]);
+        tick(&mut c);
+        alerts[2].replace(vec!["usage".into()]);
+        tick(&mut c);
+        alerts[1].replace(vec!["flight B".into()]);
+        c.command(Command::Next).unwrap();
+        assert!(tick(&mut c));
+        assert_eq!(c.index, 2);
+        c.shown_at -= c.rotate;
+        assert!(tick(&mut c));
+        assert_eq!(c.index, 1);
     }
 
     #[test]
@@ -1604,23 +1658,23 @@ mod tests {
     fn content_slow_to_prepare_doesnt_replace_newer_commands() {
         let (mut c, _) = carousel(2);
         let (newer, _) = request(content(content::Lifetime::UntilNext), 2);
-        assert!(handle_request(&mut c, &mut night(), newer, false, &[]));
+        assert!(handle_request(&mut c, &mut night(), newer, false));
         let (older, outcome) = request(content(content::Lifetime::UntilNext), 1);
-        assert!(!handle_request(&mut c, &mut night(), older, false, &[]));
+        assert!(!handle_request(&mut c, &mut night(), older, false));
         assert!(outcome.recv().unwrap().unwrap_err().contains("newer"));
         let (dismiss, _) = request(Command::Next, 3);
-        assert!(handle_request(&mut c, &mut night(), dismiss, false, &[]));
+        assert!(handle_request(&mut c, &mut night(), dismiss, false));
         let (stale, _) = request(content(content::Lifetime::UntilNext), 2);
         assert!(
-            !handle_request(&mut c, &mut night(), stale, false, &[]),
+            !handle_request(&mut c, &mut night(), stale, false),
             "dismissed stays dismissed"
         );
         assert!(!c.flashing());
         let (unrelated, _) = request(Command::Off("s1".into()), 5);
-        assert!(handle_request(&mut c, &mut night(), unrelated, false, &[]));
+        assert!(handle_request(&mut c, &mut night(), unrelated, false));
         let (image, _) = request(content(content::Lifetime::UntilNext), 4);
         assert!(
-            handle_request(&mut c, &mut night(), image, false, &[]),
+            handle_request(&mut c, &mut night(), image, false),
             "off doesn't touch content"
         );
     }
@@ -1635,7 +1689,7 @@ mod tests {
         // As the frame loop does each tick, unplugged too: ring, then requests.
         assert!(!c.ring(), "nothing to take down");
         let (pushed, _) = request(content(content::Lifetime::UntilNext), 1);
-        assert!(handle_request(&mut c, &mut night(), pushed, false, &[]));
+        assert!(handle_request(&mut c, &mut night(), pushed, false));
         assert!(!c.ring());
         assert!(c.flashing());
     }
@@ -1696,7 +1750,7 @@ mod tests {
             *ends = Local::now();
         }
         let (show, outcome) = request(Command::Show("s1".into()), 1);
-        assert!(!handle_request(&mut c, &mut night(), show, true, &[]));
+        assert!(!handle_request(&mut c, &mut night(), show, true));
         assert!(outcome.recv().unwrap().unwrap_err().contains("away"));
         assert!(c.timing() && c.timer_up(), "still waiting behind the clock");
         assert_eq!(c.index, 0);
@@ -1704,11 +1758,11 @@ mod tests {
         let (mut c, _) = carousel(2);
         c.command(content(content::Lifetime::UntilNext)).unwrap();
         let (next, outcome) = request(Command::Next, 1);
-        assert!(handle_request(&mut c, &mut night(), next, true, &[]));
+        assert!(handle_request(&mut c, &mut night(), next, true));
         assert!(outcome.recv().unwrap().is_ok());
         assert!(!c.flashing());
         let (next, outcome) = request(Command::Next, 2);
-        assert!(!handle_request(&mut c, &mut night(), next, true, &[]));
+        assert!(!handle_request(&mut c, &mut night(), next, true));
         assert!(outcome.recv().unwrap().is_err(), "nothing left to dismiss");
     }
 
@@ -1723,7 +1777,7 @@ mod tests {
                 .unwrap();
             alerts[2].replace(vec!["ICE614 squawking emergency".into()]);
             assert!(!tick(&mut c));
-            assert_eq!(c.pending, [2]);
+            assert_eq!(c.pending, [(2, "ICE614 squawking emergency".into())]);
             if expire {
                 c.flash.as_ref().unwrap().receipt.mark_sent();
                 c.flash_drawn();

@@ -131,13 +131,17 @@ screen is drawn darker: backgrounds sink nearly to black, and text, art and
 gauges keep about a third of their light, still readable from your chair.
 `night on` and `night off` hold until the schedule next changes (so a panel
 kept bright one evening dims again the next), or `night auto`. `snapshot`
-saves the panel as it looks, dimmed or not.
+saves the last frame successfully sent on the current USB connection,
+including any dimming. It fails if no frame has made it through yet or
+the service has detected a disconnect. Snapshot paths must be UTF-8,
+with no line breaks or trailing whitespace. If another snapshot is still
+writing, the service asks you to try again.
 
-While the desktop is away, `next` and `show` are refused, but pushed content
-still shows over the dim clock, and so does a running timer. `next` can
-always dismiss pushed content, including over a running timer.
-A timer that's up, and content held with `--until-next`, wait behind the
-clock until you're back.
+While the desktop is away, timed messages, images and running timers
+still show over the dim clock. Expired timers and content held with
+`--until-next` wait behind the clock until you're back. You can still
+use `next` to dismiss pushed content or an expired timer. The service
+refuses screen switches with `next` or `show` until you're back.
 
 ### Push content from scripts
 
@@ -159,8 +163,9 @@ submission, or another command that replaces it. `--for` and
 Without it, success means the service accepted the content. Its display
 time starts with that first send, so an image submitted while unplugged
 still gets its full turn after reconnection. A waiting command fails if
-its content is replaced or dismissed before it is shown. This is a single
-overlay: new submissions replace older ones, rather than joining a queue.
+its content is replaced or dismissed before it is shown. If a write is
+already in progress, its result decides whether the command succeeds.
+New submissions replace older ones without queuing.
 
 Images are centered, scaled to cover 480×480 and cropped, with EXIF
 orientation applied and transparency on black. JPEG, PNG, WebP, GIF, BMP,
@@ -235,15 +240,16 @@ defaults are used.
   or GPU reaches 85° (it must cool below 75° to trigger again), usage when a
   plan limit passes 90%, and the radar on an emergency squawk or an
   Icelandair flight on approach. A condition that lasts doesn't pin its
-  screen, and one only takes over again after ten minutes unseen, so
-  flickering at a threshold doesn't keep grabbing the panel. The radar only
-  sees traffic while it has been on screen recently, since it doesn't fetch
-  just to check.
+  screen. It can take over again after ten minutes unseen, including
+  time asleep. This keeps a reading that flickers at a threshold from
+  repeatedly taking over. Queued alerts that clear before their turn
+  are skipped. The radar only sees traffic while it has been on screen
+  recently, since it doesn't fetch just to check.
 - **Sensors:** CPU temperature from hwmon (`k10temp` Tdie/Tctl,
   `coretemp`), CPU load and memory from `/proc`, GPU temperature, load and
   power from NVML, polled every 3 s. Missing sensors are retried every 30 s
-  (`src/screens/sensors.rs`). If a poll goes unanswered for 15 s, readings
-  become unavailable until polling recovers.
+  (`src/screens/sensors.rs`). If a poll stalls for 15 s or the machine
+  sleeps that long, readings stay blank until a fresh sample arrives.
 - **Theme:** colors from `~/.local/state/omarchy/current/theme/colors.toml`,
   font from `omarchy-font-current` via fontconfig, falling back to the system
   sans (`src/theme.rs`). Both are reloaded when `colors.toml` or
@@ -259,14 +265,16 @@ defaults are used.
   replaces the time until the reset (`src/screens/usage/`).
 - **Radar:** aircraft from [adsb.fi](https://adsb.fi)'s open data API
   (community ADS-B receivers, no key, personal non-commercial use), polled
-  every 10 s while the radar is on screen and for 20 s after, backing off
-  on errors and slowing down on HTTP 429. ([adsb.lol](https://adsb.lol)
-  serves the same format but kept rate limiting it.) Positions are dead
-  reckoned between polls, so blips glide at the 15 fps animation rate. The
-  static scope, rings and map are drawn once per theme. Text layouts and glyph
-  coverage are cached with bounded memory; moving labels use eight subpixel
-  phases per axis (at most 1/16 pixel rounding). Coastline from Natural
-  Earth, runways from OurAirports (`src/screens/radar/`).
+  every 10 s while the radar is on screen and for 20 s after it rotates
+  out. Turning the radar off, going away or losing the panel cancels that
+  grace period. Polling backs off on errors and slows down on HTTP 429.
+  ([adsb.lol](https://adsb.lol) serves the same format but kept rate
+  limiting it.) Positions are dead reckoned between polls, so blips glide
+  at the 15 fps animation rate. The static scope, rings and map are drawn
+  once per theme. Text layouts and glyph coverage are cached with bounded
+  memory. Moving labels use eight subpixel phases per axis (at most 1/16
+  pixel rounding). Coastline from Natural Earth, runways from OurAirports
+  (`src/screens/radar/`).
 - **Music:** players are found on the session bus over MPRIS, polled
   with `busctl` (one call for the list of players, one for each player's
   state) every 2 s while the screen is up and every 5 s while it isn't,
@@ -283,7 +291,8 @@ defaults are used.
   (`src/screens/music/`).
 - **Away:** while the Hyprland session is locked or every monitor is off,
   a dim clock replaces the screens, which stop updating, so the radar stops
-  fetching and plan usage isn't on display. Checked every 2 s over
+  fetching and plan usage isn't on display. The clock also covers startup
+  until Hyprland answers or is absent. Checked every 2 s over
   Hyprland's IPC socket (`src/desktop.rs`).
 - **Night:** the picture is passed through a tone curve on its way to the
   encoder: each channel scaled to `brightness` at its brightest and darker
@@ -301,8 +310,9 @@ defaults are used.
 - **Recovery:** a sender thread owns the panel and resends the latest frame
   every second whatever the frame loop is doing (`src/sender.rs`). It
   reconnects when the cooler is unplugged or a write fails, and after
-  suspend (detected as the wall clock jumping ahead of the monotonic
-  clock). Reconnection waits for a fresh frame of the current content.
+  suspend (detected when boot time advances over 5 s more than the
+  monotonic clock). Reconnection waits for a fresh frame of the current
+  content.
 
 ## Development
 

@@ -200,6 +200,13 @@ fn is_icelandair(ident: &str) -> bool {
 }
 
 impl Screen for Radar {
+    fn activity(&mut self, active: bool, _visible: bool) {
+        // Only normal rotation gets the feed's idle grace period.
+        if !active {
+            self.feed.lock().unwrap().pause();
+        }
+    }
+
     fn update(&mut self, now: DateTime<Local>) -> bool {
         self.now = Stamp::now();
         self.utc = now.with_timezone(&Utc);

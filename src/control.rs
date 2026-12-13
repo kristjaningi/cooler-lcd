@@ -33,6 +33,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use crate::content::{Prepared, Submission, Visual};
 use crate::log::Log;
 use crate::night::Mode;
+use crate::sender::Sender;
 
 /// Verbs accepted on the command line and the socket.
 pub const VERBS: &[&str] = &[
@@ -123,13 +124,16 @@ impl std::error::Error for AlreadyRunning {}
 /// of the process, socket or not, so two instances can't both drive the
 /// panel, nor both decide the socket is stale and remove each other's.
 /// Fails with `AlreadyRunning` if another instance holds it.
-pub fn start() -> Result<(File, Result<mpsc::Receiver<Request>>)> {
-    start_in(&runtime_dir()?)
+pub fn start(sender: Sender) -> Result<(File, Result<mpsc::Receiver<Request>>)> {
+    start_in(&runtime_dir()?, sender)
 }
 
-fn start_in(dir: &Path) -> Result<(File, Result<mpsc::Receiver<Request>>)> {
+fn start_in(dir: &Path, sender: Sender) -> Result<(File, Result<mpsc::Receiver<Request>>)> {
     let lock = lock_in(dir)?;
-    Ok((lock, listen(&dir.join("cooler-lcd.sock"))))
+    Ok((
+        lock,
+        listen_with(&dir.join("cooler-lcd.sock"), sender, |_| {}),
+    ))
 }
 
 fn lock_in(dir: &Path) -> Result<File> {
@@ -140,15 +144,12 @@ fn lock_in(dir: &Path) -> Result<File> {
     Ok(lock)
 }
 
-fn listen(path: &Path) -> Result<mpsc::Receiver<Request>> {
-    listen_with(path, |_| {})
-}
-
-/// `listen`, calling `before_serving` on each connection's thread with
+/// Listen, calling `before_serving` on each connection's thread with
 /// the connection's index in the order they were accepted, before it's
 /// served: lets tests hold one back.
 fn listen_with(
     path: &Path,
+    sender: Sender,
     before_serving: impl Fn(usize) + Send + Sync + 'static,
 ) -> Result<mpsc::Receiver<Request>> {
     // Left over from a previous run that didn't get to clean up.
@@ -184,10 +185,11 @@ fn listen_with(
             let (tx, slot) = (tx.clone(), Slot(active.clone()));
             let (before_serving, i) = (before_serving.clone(), index);
             index += 1;
+            let sender = sender.clone();
             let spawned = thread::Builder::new().spawn(move || {
                 let _slot = slot;
                 before_serving(i);
-                serve(stream, &tx, accepted, order);
+                serve(stream, &tx, accepted, order, &sender);
             });
             if let Err(e) = spawned {
                 log.error(format!("control socket: starting a thread: {e}"));
@@ -224,7 +226,13 @@ fn next_order() -> u64 {
 }
 
 /// Serves the connection accepted at `accepted`, `order`th of them.
-fn serve(stream: UnixStream, requests: &mpsc::SyncSender<Request>, accepted: Instant, order: u64) {
+fn serve(
+    stream: UnixStream,
+    requests: &mpsc::SyncSender<Request>,
+    accepted: Instant,
+    order: u64,
+    sender: &Sender,
+) {
     let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
     let outcome = read_command(&stream, accepted + READ_DEADLINE)
         .and_then(|line| parse(&line))
@@ -237,6 +245,18 @@ fn serve(stream: UnixStream, requests: &mpsc::SyncSender<Request>, accepted: Ins
             let deadline = accepted + reply_budget(image) - Duration::from_millis(500);
             if !wait && Instant::now() >= deadline {
                 return Err("preparing the content took too long; not carried out".into());
+            }
+            if let Command::Snapshot(path) = command {
+                // Keep filesystem I/O off the frame loop and serialize writes
+                // so two clients cannot interleave JPEGs at the same path.
+                static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                let _guard = WRITING
+                    .try_lock()
+                    .map_err(|_| "another snapshot is in progress")?;
+                let frame = sender
+                    .delivered()
+                    .ok_or("no confirmed frame on this connection")?;
+                return crate::snapshot(&frame, &path);
             }
             let (reply, outcome) = mpsc::channel();
             let expires = (!wait).then_some(deadline);
@@ -342,13 +362,27 @@ fn read_command(mut stream: &UnixStream, deadline: Instant) -> Result<String, St
             return Err(format!("command too long (over {MAX_LINE} bytes)"));
         }
         if end.is_some() || n == 0 {
+            if end.is_some() && line.last() == Some(&b'\r') {
+                line.pop();
+            }
             return String::from_utf8(line).map_err(|_| "command isn't UTF-8".into());
         }
     }
 }
 
 fn parse(line: &str) -> Result<Command, String> {
-    let line = line.trim();
+    // A path is literal. Never trim it into a different overwrite target.
+    let line = line.trim_start();
+    if let Some(path) = line.strip_prefix("snapshot ") {
+        if path.contains('\r') {
+            return Err("snapshot paths can't contain line breaks".into());
+        }
+        let path = Path::new(path.trim_start());
+        if path.is_absolute() {
+            return Ok(Command::Snapshot(path.into()));
+        }
+    }
+    let line = line.trim_end();
     if line.starts_with('{') {
         return serde_json::from_str::<Submission>(line)
             .map_err(|e| format!("invalid content request: {e}"))?
@@ -367,7 +401,6 @@ fn parse(line: &str) -> Result<Command, String> {
         ("flash", text) if !text.is_empty() && text.len() <= 1024 => {
             Ok(Command::Content(Prepared::message(text.into())))
         }
-        ("snapshot", path) if Path::new(path).is_absolute() => Ok(Command::Snapshot(path.into())),
         ("timer", "stop") => Ok(Command::TimerStop),
         ("timer", length) if !length.is_empty() => parse_length(length).map(Command::Timer),
         ("night", "") => Ok(Command::Night(None)),
@@ -440,16 +473,12 @@ pub fn send(args: &[String]) -> Result<String> {
         };
         (line, submission.options.wait, verb == "image")
     } else if verb == "snapshot" && args.len() > 1 {
-        let path = std::path::absolute(args[1..].join(" "))?;
-        if path
-            .as_os_str()
-            .as_encoded_bytes()
-            .iter()
-            .any(|b| matches!(b, b'\n' | b'\r'))
-        {
-            bail!("snapshot paths can't contain line breaks");
+        // absolute() normalizes "file/." into "file", a different target.
+        let mut path = PathBuf::from(args[1..].join(" "));
+        if path.is_relative() {
+            path = std::env::current_dir()?.join(path);
         }
-        (format!("snapshot {}", path.display()), false, false)
+        (snapshot_line(&path)?, false, false)
     } else {
         (args.join(" ").replace(['\n', '\r'], " "), false, false)
     };
@@ -471,11 +500,27 @@ pub fn send(args: &[String]) -> Result<String> {
         .read_line(&mut reply)
         .map_err(|e| match e.kind() {
             ErrorKind::WouldBlock | ErrorKind::TimedOut => {
-                anyhow!("no answer from cooler-lcd in time; not carried out")
+                if verb == "snapshot" {
+                    anyhow!("no answer from cooler-lcd in time; snapshot may still be writing")
+                } else {
+                    anyhow!("no answer from cooler-lcd in time; not carried out")
+                }
             }
             _ => e.into(),
         })?;
     ensure_reply(read, &reply)
+}
+
+fn snapshot_line(path: &Path) -> Result<String> {
+    let path = path.to_str().context("snapshot path isn't valid UTF-8")?;
+    if path.contains(['\n', '\r']) {
+        bail!("snapshot paths can't contain line breaks");
+    }
+    // Older services strip trailing whitespace before opening the path.
+    if path.trim_end() != path {
+        bail!("snapshot paths can't end in whitespace");
+    }
+    Ok(format!("snapshot {path}"))
 }
 
 fn ensure_line(line: &str) -> Result<()> {
@@ -514,6 +559,15 @@ mod tests {
         assert!(parse("on").is_err());
         assert!(
             matches!(parse("snapshot /tmp/a b.jpg"), Ok(Command::Snapshot(p)) if p == Path::new("/tmp/a b.jpg"))
+        );
+        assert!(
+            matches!(parse("snapshot /tmp/a.jpg "), Ok(Command::Snapshot(p)) if p == Path::new("/tmp/a.jpg "))
+        );
+        assert!(
+            snapshot_line(Path::new("/tmp/a.jpg "))
+                .unwrap_err()
+                .to_string()
+                .contains("whitespace")
         );
         assert!(parse("snapshot out.jpg").is_err(), "relative to what?");
         assert!(parse("flash").is_err());
@@ -621,10 +675,14 @@ mod tests {
         let dir = runtime("no-socket");
         // Something that isn't a socket, and can't be removed as a stale one.
         std::fs::create_dir(dir.join("cooler-lcd.sock")).unwrap();
-        let (held, listening) = start_in(&dir).unwrap();
+        let (held, listening) = start_in(&dir, Sender::default()).unwrap();
         assert!(listening.is_err(), "can't bind over a directory");
         assert!(lock_in(&dir).unwrap_err().is::<AlreadyRunning>());
-        assert!(start_in(&dir).unwrap_err().is::<AlreadyRunning>());
+        assert!(
+            start_in(&dir, Sender::default())
+                .unwrap_err()
+                .is::<AlreadyRunning>()
+        );
         drop(held);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -638,7 +696,7 @@ mod tests {
         // wait is bounded, so a failing test can't hang it.
         let (open, gate) = mpsc::channel::<()>();
         let gate = std::sync::Mutex::new(gate);
-        let requests = listen_with(&socket, move |i| {
+        let requests = listen_with(&socket, Sender::default(), move |i| {
             if i % 2 == 0 {
                 let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(5));
             }
@@ -675,8 +733,7 @@ mod tests {
                 &mut carousel,
                 &mut night,
                 request,
-                false,
-                &[]
+                false
             ));
             assert_eq!(reply(quick), "ok\n");
             open.send(()).unwrap();
@@ -686,13 +743,24 @@ mod tests {
                 &mut carousel,
                 &mut night,
                 request,
-                false,
-                &[]
+                false
             ));
             assert!(reply(slow).contains("newer command came first"));
             assert_eq!(carousel.flashing(), newer != "next");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn serve_one(stream: UnixStream, tx: mpsc::SyncSender<Request>) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            serve(
+                stream,
+                &tx,
+                Instant::now(),
+                next_order(),
+                &Sender::default(),
+            )
+        })
     }
 
     fn carousel() -> crate::Carousel {
@@ -717,7 +785,7 @@ mod tests {
                 .set_read_timeout(Some(Duration::from_millis(50)))
                 .unwrap();
             let (tx, requests) = mpsc::sync_channel(MAX_CLIENTS);
-            let worker = thread::spawn(move || serve(server, &tx, Instant::now(), next_order()));
+            let worker = serve_one(server, tx);
             client.write_all(format!("{line}\n").as_bytes()).unwrap();
             let request = requests.recv_timeout(Duration::from_secs(1)).unwrap();
             assert!(
@@ -729,8 +797,7 @@ mod tests {
                 &mut carousel,
                 &mut crate::Night::new(&crate::Config::default()),
                 request,
-                false,
-                &[]
+                false
             ));
             let mut reply = String::new();
             let mut client = BufReader::new(client);
@@ -782,7 +849,7 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(1)))
             .unwrap();
         let (tx, requests) = mpsc::sync_channel(MAX_CLIENTS);
-        let worker = thread::spawn(move || serve(server, &tx, Instant::now(), next_order()));
+        let worker = serve_one(server, tx);
         let submission =
             Submission::from_args(&["image", "/nonexistent/cooler-lcd.png"].map(String::from))
                 .unwrap();
@@ -815,7 +882,7 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
         let (tx, requests) = mpsc::sync_channel(MAX_CLIENTS);
-        let worker = thread::spawn(move || serve(server, &tx, Instant::now(), next_order()));
+        let worker = serve_one(server, tx);
         client
             .write_all(format!("{}\n", serde_json::to_string(&submission).unwrap()).as_bytes())
             .unwrap();
@@ -826,8 +893,7 @@ mod tests {
             &mut carousel,
             &mut crate::Night::new(&crate::Config::default()),
             request,
-            false,
-            &[]
+            false
         ));
         let mut reply = String::new();
         BufReader::new(client).read_line(&mut reply).unwrap();
@@ -845,7 +911,7 @@ mod tests {
     fn a_full_queue_refuses_content_without_retaining_more_frames() {
         let (mut client, server) = UnixStream::pair().unwrap();
         let (tx, _requests) = mpsc::sync_channel(0);
-        let worker = thread::spawn(move || serve(server, &tx, Instant::now(), next_order()));
+        let worker = serve_one(server, tx);
         client
             .set_read_timeout(Some(Duration::from_secs(1)))
             .unwrap();
