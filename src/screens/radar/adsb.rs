@@ -109,12 +109,7 @@ fn run(shared: &Shared, url: &str) {
         .user_agent(concat!("cooler-lcd/", env!("CARGO_PKG_VERSION")))
         .build()
         .into();
-    // `pace` is the steady interval between successful polls; `backoff`
-    // the wait while errors persist.
-    let mut pace = POLL;
-    let mut backoff = POLL;
-    // Whether the last poll succeeded, so this one comes at the steady pace.
-    let mut steady = true;
+    let mut pacing = Pacing::default();
     // Set under the lock that `want` takes, so a radar that comes up after
     // this is looked at wakes the thread, and one that came up before is
     // seen below.
@@ -134,26 +129,10 @@ fn run(shared: &Shared, url: &str) {
                 s.aircraft = aircraft;
                 s.seq += 1;
                 s.fetched_at = Some(Stamp::now());
-                pace = relax(pace);
-                backoff = pace;
-                steady = true;
-                pace
+                pacing.succeeded()
             }
             Err(e) => {
-                backoff = match e {
-                    FetchError::RateLimited(retry_after) => {
-                        // Only a 429 at the steady pace says the pace is
-                        // too fast. More of them while backing off would
-                        // leave it at its slowest for hours after a long
-                        // spell of them.
-                        if steady {
-                            pace = slow_down(pace);
-                        }
-                        rate_limited(backoff, retry_after)
-                    }
-                    FetchError::Other(_) => (backoff * 2).min(MAX_BACKOFF),
-                };
-                steady = false;
+                let backoff = pacing.failed(&e);
                 let msg = match e {
                     FetchError::RateLimited(_) => "adsb.fi: rate limited".to_string(),
                     FetchError::Other(e) => format!("{e:#}"),
@@ -163,7 +142,7 @@ fn run(shared: &Shared, url: &str) {
                     eprintln!(
                         "radar: {msg}; retrying in {}s, then polling every {:.1}s",
                         backoff.as_secs(),
-                        pace.as_secs_f32()
+                        pacing.pace.as_secs_f32()
                     );
                 }
                 s.error = Some(msg);
@@ -171,6 +150,52 @@ fn run(shared: &Shared, url: &str) {
             }
         };
         thread::sleep(wait);
+    }
+}
+
+/// How long to wait before the next poll.
+struct Pacing {
+    /// The steady interval between successful polls.
+    pace: Duration,
+    /// The wait while errors persist.
+    backoff: Duration,
+    /// Whether the last poll succeeded, so this one came at the steady pace.
+    steady: bool,
+}
+
+impl Default for Pacing {
+    fn default() -> Self {
+        Self {
+            pace: POLL,
+            backoff: POLL,
+            steady: true,
+        }
+    }
+}
+
+impl Pacing {
+    fn succeeded(&mut self) -> Duration {
+        self.pace = relax(self.pace);
+        self.backoff = self.pace;
+        self.steady = true;
+        self.pace
+    }
+
+    fn failed(&mut self, error: &FetchError) -> Duration {
+        self.backoff = match error {
+            FetchError::RateLimited(retry_after) => {
+                // Only a 429 at the steady pace says the pace is too fast.
+                // More of them while backing off would leave it at its
+                // slowest for hours after a long spell of them.
+                if self.steady {
+                    self.pace = slow_down(self.pace);
+                }
+                rate_limited(self.backoff, *retry_after)
+            }
+            FetchError::Other(_) => (self.backoff * 2).min(MAX_BACKOFF),
+        };
+        self.steady = false;
+        self.backoff
     }
 }
 
@@ -325,6 +350,29 @@ mod tests {
         }
         assert!(pace > POLL);
         assert_eq!(relax(pace), POLL);
+    }
+
+    #[test]
+    fn a_spell_of_rate_limiting_slows_the_pace_once() {
+        let limited = FetchError::RateLimited(None);
+        let mut pacing = Pacing::default();
+        assert_eq!(pacing.failed(&limited), RATE_LIMIT_BACKOFF);
+        for _ in 0..20 {
+            pacing.failed(&limited);
+        }
+        assert_eq!(pacing.backoff, MAX_BACKOFF);
+        assert_eq!(pacing.pace, POLL + PACE_STEP, "not once per 429");
+        // Nor does a 429 after another error say anything about the pace.
+        let mut pacing = Pacing::default();
+        pacing.failed(&FetchError::Other(anyhow!("offline")));
+        pacing.failed(&limited);
+        assert_eq!(pacing.pace, POLL);
+        // Back at the steady pace, the next spell slows it again.
+        assert_eq!(pacing.succeeded(), POLL);
+        pacing.failed(&limited);
+        assert_eq!(pacing.succeeded(), POLL + PACE_STEP - PACE_RELAX);
+        pacing.failed(&limited);
+        assert_eq!(pacing.pace, POLL + PACE_STEP * 2 - PACE_RELAX);
     }
 
     #[test]
