@@ -222,14 +222,6 @@ fn main() -> Result<()> {
             woken = idle(requests.as_ref(), OFFLINE_TICK);
             continue;
         };
-        if shown_connection != Some(connection) {
-            // A quick reconnect can skip the offline branch between ticks.
-            if shown_connection.take().is_some() {
-                carousel.activity(false);
-            }
-            dirty = true;
-        }
-
         // Follow Omarchy theme and font switches. The theme directory is
         // briefly missing while Omarchy swaps it in, so ignore that state.
         let stamp = if theme_checked_at.elapsed() >= THEME_CHECK {
@@ -250,6 +242,8 @@ fn main() -> Result<()> {
             }
         }
 
+        // Start the turn after any slow font lookup on reconnect.
+        dirty |= update_connection(&mut carousel, &mut shown_connection, connection);
         // While the desktop is locked or dark, a dim clock stands in for the
         // carousel, whose screens then stop updating (and fetching).
         let away = desktop.away();
@@ -346,6 +340,21 @@ fn main() -> Result<()> {
             wake.saturating_duration_since(Instant::now()),
         );
     }
+}
+
+/// A new USB connection needs a fresh frame. Only a successful publish
+/// records the new connection in `shown`.
+fn update_connection(carousel: &mut Carousel, shown: &mut Option<u64>, connection: u64) -> bool {
+    if *shown == Some(connection) {
+        return false;
+    }
+    // A quick reconnect can skip the offline branch between ticks.
+    if shown.take().is_some() {
+        carousel.activity(false);
+    }
+    // A screen selected with `show` while unplugged hasn't had its turn yet.
+    carousel.resume();
+    true
 }
 
 /// A desktop transition can switch between a timer and held content even
@@ -866,9 +875,7 @@ impl Carousel {
         Ok(format!("{name} off"))
     }
 
-    /// Gives the screen on display a fresh turn, after the desktop was away
-    /// (when the carousel stands still), so it isn't swapped out the moment
-    /// someone's back.
+    /// Give the screen a fresh turn when the desktop or panel comes back.
     fn resume(&mut self) {
         self.shown_at = Instant::now();
     }
@@ -1082,6 +1089,29 @@ mod tests {
         assert!(!tick(&mut c));
         assert_eq!(c.index, 0);
         assert!(c.progress().unwrap() < 0.1, "the bar starts over");
+    }
+
+    #[test]
+    fn offline_show_gets_a_full_turn_on_connection() {
+        let (mut c, _) = carousel(2);
+        c.command(Command::Off("s1".into())).unwrap();
+        let (show, reply) = request(Command::Show("s1".into()), 1);
+        handle_request(&mut c, &mut night(), show, false);
+        assert!(reply.recv().unwrap().is_ok());
+        c.activity(false);
+        c.shown_at -= c.rotate * 2;
+
+        let mut shown = None;
+        assert!(update_connection(&mut c, &mut shown, 1));
+        assert!(!tick(&mut c));
+        assert_eq!(c.index, 1);
+        assert!(c.progress().unwrap() < 0.1);
+
+        shown = Some(1);
+        c.shown_at -= c.rotate;
+        assert!(!update_connection(&mut c, &mut shown, 1));
+        assert!(tick(&mut c));
+        assert_eq!(c.index, 0, "back to the enabled screen after one turn");
     }
 
     #[test]

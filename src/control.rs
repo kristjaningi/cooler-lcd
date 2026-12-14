@@ -309,28 +309,19 @@ fn wait_for(
     }
 }
 
-/// A client sends nothing after its command, so a readable end of file
-/// (or an error) means it has closed the connection.
+/// EOF can just mean the client finished writing its command. On a Linux
+/// Unix socket a full close also reports POLLHUP, even with unread data.
 fn hung_up(stream: &UnixStream) -> bool {
     use std::os::fd::AsRawFd;
-    let mut byte = 0u8;
-    // SAFETY: a one-byte peek into a local buffer on a socket we own.
-    let n = unsafe {
-        libc::recv(
-            stream.as_raw_fd(),
-            (&raw mut byte).cast(),
-            1,
-            libc::MSG_PEEK | libc::MSG_DONTWAIT,
-        )
+    let mut fd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: 0,
+        revents: 0,
     };
-    match n {
-        0 => true,
-        n if n > 0 => false,
-        _ => !matches!(
-            std::io::Error::last_os_error().kind(),
-            ErrorKind::WouldBlock | ErrorKind::Interrupted
-        ),
-    }
+    // SAFETY: one valid pollfd for the borrowed socket. An interrupted
+    // poll leaves the client waiting until the next check.
+    let ready = unsafe { libc::poll(&mut fd, 1, 0) };
+    ready > 0 && fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
 }
 
 /// Reads one command line, which has to arrive whole by `deadline` and be
@@ -829,10 +820,33 @@ mod tests {
     }
 
     #[test]
+    fn a_client_can_end_its_command_with_eof_and_still_wait_for_delivery() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let (tx, requests) = mpsc::sync_channel(MAX_CLIENTS);
+        let worker = serve_one(server, tx);
+        let submission =
+            Submission::from_args(&["flash", "hello", "--wait"].map(String::from)).unwrap();
+        client
+            .write_all(&serde_json::to_vec(&submission).unwrap())
+            .unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let request = requests.recv_timeout(READ_DEADLINE).unwrap();
+        // Simulate a USB write that takes longer than the first hangup check.
+        thread::sleep(HANGUP_CHECK + Duration::from_millis(100));
+        request.reply.send(Ok(String::new())).unwrap();
+        let mut reply = String::new();
+        BufReader::new(client).read_line(&mut reply).unwrap();
+        assert_eq!(reply, "ok\n");
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn a_waiting_connection_lets_go_once_its_client_does() {
         let (client, server) = UnixStream::pair().unwrap();
         let (_keep, outcome) = mpsc::channel();
         assert!(!hung_up(&server));
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        assert!(!hung_up(&server), "still reading the reply");
         drop(client);
         assert!(hung_up(&server));
         assert!(

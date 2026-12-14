@@ -399,9 +399,19 @@ impl View {
         }
     }
 
-    /// Screen position of a latitude/longitude (local flat-earth
-    /// projection, turned so `up` points to the top).
-    pub fn project(&self, (lat, lon): (f32, f32)) -> (f32, f32) {
+    /// Project traffic on the nearest side of the date line, including
+    /// positions dead reckoned past ±180°.
+    pub fn project(&self, (lat, mut lon): (f32, f32)) -> (f32, f32) {
+        let delta = lon - self.center.1;
+        if delta.abs() > 180.0 {
+            lon -= 360.0 * (delta / 360.0).round();
+        }
+        self.project_map((lat, lon))
+    }
+
+    /// Keep the fixed Iceland map on one continuous longitude axis.
+    /// Wrapping individual vertices can draw a line across a distant scope.
+    fn project_map(&self, (lat, lon): (f32, f32)) -> (f32, f32) {
         let (clat, clon) = self.center;
         let north = (lat - clat) * 60.0;
         let east = (lon - clon) * 60.0 * clat.to_radians().cos();
@@ -545,7 +555,7 @@ fn draw_map(px: &mut Pixmap, p: &Palette, view: &View, scope: &Mask) {
     for coast in geo::COAST {
         let mut pb = PathBuilder::new();
         for (i, &pt) in coast.iter().enumerate() {
-            let (x, y) = view.project(pt);
+            let (x, y) = view.project_map(pt);
             if i == 0 {
                 pb.move_to(x, y);
             } else {
@@ -586,11 +596,11 @@ fn draw_map(px: &mut Pixmap, p: &Palette, view: &View, scope: &Mask) {
         }
     }
     for rw in geo::RUNWAYS {
-        let [a, b] = rw.ends.map(|(_, pos)| view.project(pos));
+        let [a, b] = rw.ends.map(|(_, pos)| view.project_map(pos));
         line(px, a, b, 3.0, p.glow[9], 255, Some(scope));
     }
     for (name, pos) in AIRPORTS {
-        let (x, y) = view.project(*pos);
+        let (x, y) = view.project_map(*pos);
         p.text(px, name, 12.0, x - 10.0, y + 18.0, p.glow[6], Align::Right);
     }
 }
@@ -1043,6 +1053,26 @@ mod tests {
         // Both airports are on the scope.
         for (_, pos) in AIRPORTS {
             assert!(in_scope(view.project(*pos)));
+        }
+    }
+
+    #[test]
+    fn projects_nearby_traffic_across_the_date_line() {
+        for sign in [1.0, -1.0] {
+            let view = View::new((0.0, sign * 179.9), 0.0);
+            let pos = view.project((0.0, -sign * 179.9));
+            assert!(in_scope(pos));
+            assert!((pos.0 - C - sign * 12.0 * PX_PER_NM).abs() < 0.05);
+            assert_eq!(pos.1, C);
+        }
+    }
+
+    #[test]
+    fn a_distant_runway_never_spans_the_scope() {
+        // The opposite meridian cuts through Keflavik's runway 10/28.
+        let view = View::new((63.985, 157.38), 0.0);
+        for runway in runways::directions(&view) {
+            assert!(runway.threshold.0 < 0.0, "both ends stay west of the scope");
         }
     }
 

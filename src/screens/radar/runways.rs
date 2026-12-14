@@ -48,7 +48,7 @@ pub struct Direction {
 pub fn directions(view: &View) -> impl Iterator<Item = Direction> {
     geo::RUNWAYS.iter().flat_map(|rw| {
         let [(ident_a, a), (ident_b, b)] = rw.ends;
-        let (a, b) = (view.project(a), view.project(b));
+        let (a, b) = (view.project_map(a), view.project_map(b));
         let (dx, dy) = (b.0 - a.0, b.1 - a.1);
         let len = dx.hypot(dy);
         let dir = (dx / len, dy / len);
