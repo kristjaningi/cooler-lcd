@@ -146,6 +146,8 @@ fn main() -> Result<()> {
         Config::default()
     });
     let mut carousel = Carousel::new(args.screen, &config, &mut log)?;
+    // Taken before loading, so a switch made meanwhile is still noticed.
+    let mut theme_stamp = theme::stamp();
     // The theme as loaded, and as drawn: at night a light one turns dark.
     let mut day_theme = Theme::load(false)?;
     let mut theme = day_theme.clone();
@@ -190,7 +192,6 @@ fn main() -> Result<()> {
     let mut away_screen = screens::away();
     let mut was_away = false;
     let mut showed_away = false;
-    let mut theme_stamp = theme::stamp();
     let mut theme_checked_at = Instant::now();
     let mut night = Night::new(&config);
     let mut was_dark = false;
