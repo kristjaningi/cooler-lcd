@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, Thread};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -251,8 +251,9 @@ fn fetch(agent: &ureq::Agent, url: &str) -> Result<Vec<Aircraft>, FetchError> {
 
 #[derive(Deserialize)]
 struct Response {
+    /// Read one at a time, so an entry that doesn't parse costs only itself.
     #[serde(default)]
-    ac: Vec<Entry>,
+    ac: Vec<Value>,
 }
 
 #[derive(Deserialize)]
@@ -267,8 +268,8 @@ struct Entry {
     alt_baro: Option<Value>,
     gs: Option<f32>,
     track: Option<f32>,
-    baro_rate: Option<i32>,
-    geom_rate: Option<i32>,
+    baro_rate: Option<f32>,
+    geom_rate: Option<f32>,
     squawk: Option<String>,
     emergency: Option<String>,
     seen_pos: Option<f32>,
@@ -276,8 +277,18 @@ struct Entry {
 
 fn parse(body: &str, now: Stamp) -> Result<Vec<Aircraft>> {
     let resp: Response = serde_json::from_str(body).context("parsing adsb.fi response")?;
-    Ok(resp
+    let listed = resp.ac.len();
+    let entries: Vec<Entry> = resp
         .ac
+        .into_iter()
+        .filter_map(|e| serde_json::from_value(e).ok())
+        .collect();
+    // Not one readable is a changed format, not an empty sky.
+    ensure!(
+        listed == 0 || !entries.is_empty(),
+        "none of adsb.fi's {listed} aircraft could be read"
+    );
+    Ok(entries
         .into_iter()
         // Fixed ground transmitters (towers, test beacons) are not traffic.
         .filter(|e| !e.kind.ends_with("_nt"))
@@ -316,7 +327,7 @@ fn parse(body: &str, now: Stamp) -> Result<Vec<Aircraft>> {
                 alt,
                 gs: e.gs.filter(|g| (0.0..=MAX_GS).contains(g)),
                 track: e.track.filter(|t| t.is_finite()),
-                vrate: e.baro_rate.or(e.geom_rate),
+                vrate: e.baro_rate.or(e.geom_rate).map(|r| r.round() as i32),
                 emergency: squawk_emergency || flagged,
                 fixed_at: now.checked_sub(age).unwrap_or(now),
                 hex: e.hex,
@@ -438,5 +449,17 @@ mod tests {
         assert!(!ac[0].emergency);
         assert_eq!((ac[1].ident.as_str(), ac[1].alt), ("4cc2aa", None));
         assert!(ac[1].emergency);
+    }
+
+    #[test]
+    fn a_malformed_entry_costs_only_itself() {
+        let good = r#"{"hex":"4cc516","lat":64.1,"lon":-21.9,"baro_rate":-64.5}"#;
+        let bad = r#"{"lat":64.1,"lon":-21.9},{"hex":"4cc517","lat":"north","lon":-21.9},null"#;
+        let ac = parse(&format!(r#"{{"ac":[{bad},{good}]}}"#), Stamp::now()).unwrap();
+        assert_eq!(ac.len(), 1);
+        assert_eq!((ac[0].hex.as_str(), ac[0].vrate), ("4cc516", Some(-65)));
+        // An empty sky is fine; a list with nothing readable in it isn't.
+        assert!(parse(r#"{"ac":[]}"#, Stamp::now()).unwrap().is_empty());
+        assert!(parse(&format!(r#"{{"ac":[{bad}]}}"#), Stamp::now()).is_err());
     }
 }
