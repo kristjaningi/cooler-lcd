@@ -43,6 +43,7 @@ scripts and keybindings. You can use it in place of TRCC.
 Trails show where each aircraft has been. A vector shows where it's headed.
 Labels give the callsign, altitude in hundreds of feet, climb or descent
 and ground speed. Arrivals and departures include the airport and runway.
+Where labels would collide, the less important aircraft shows only its blip.
 
 **`music`** fills the display with album art, title, artist and track
 progress. It joins the rotation while music plays and stays for 30 seconds

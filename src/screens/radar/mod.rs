@@ -26,7 +26,7 @@ use tiny_skia::{
 use super::Screen;
 use crate::clock::Stamp;
 use crate::draw::text_cache::TextCache;
-use crate::draw::{Align, mix};
+use crate::draw::{Align, mix, text_width};
 use crate::render::SIZE;
 use crate::theme::{Rgb, Theme};
 
@@ -62,7 +62,12 @@ const ICELANDAIR: &str = "ICE";
 /// Icelandair gold, fixed rather than themed so the flag carrier always
 /// stands out from the phosphor.
 const GOLD: Rgb = Rgb(255, 184, 28);
-/// Arrivals and departures listed in the HUD, at most.
+/// Everything meant to be read, which is from across the desk.
+const TEXT: f32 = 24.0;
+/// The feed's attribution, which only has to be there.
+const FINE_PRINT: f32 = 14.0;
+/// Arrivals and departures listed in the HUD, at most: one in each of the
+/// bottom corners.
 const MOVEMENTS: usize = 2;
 /// One beacon pulse around each Icelandair aircraft.
 const PULSE: Duration = Duration::from_millis(1800);
@@ -242,11 +247,14 @@ impl Screen for Radar {
             .collect();
         // Ground traffic first, so airborne blips and their labels sit on
         // top, with Icelandair above the rest and emergencies above all.
+        // By address after that, so the order holds from one fetch to the
+        // next.
         targets.sort_by_key(|(t, _)| {
             (
                 t.ac.alt.is_some(),
                 t.ac.emergency,
                 is_icelandair(&t.ac.ident),
+                &*t.ac.hex,
             )
         });
         let pulse = self.pulse();
@@ -255,10 +263,6 @@ impl Screen for Radar {
         }
 
         let airborne = targets.iter().filter(|(t, _)| t.ac.alt.is_some()).count();
-        let icelandair = targets
-            .iter()
-            .filter(|(t, _)| t.ac.alt.is_some() && is_icelandair(&t.ac.ident))
-            .count();
         let mut movements: Vec<(runways::Movement, &str)> = targets
             .iter()
             .filter_map(|(t, pos)| {
@@ -268,12 +272,16 @@ impl Screen for Radar {
             .collect();
         movements.sort_by_key(|(m, ident)| (m.kind == runways::Kind::Departure, *ident));
         movements.truncate(MOVEMENTS);
+        // The most important first, as the rest make way for them.
+        let mut taken = hud_areas(movements.len());
+        for (track, pos) in targets.iter().rev() {
+            draw_label(px, &p, &self.view, &track.ac, *pos, beam, &mut taken);
+        }
         draw_hud(
             px,
             &p,
             self.status,
             airborne,
-            icelandair,
             &movements,
             self.utc,
             self.now - self.started,
@@ -488,7 +496,7 @@ fn draw_scope(px: &mut Pixmap, p: &Palette, view: &View) {
         if major {
             let (x, y) = polar(45.0, nm * PX_PER_NM);
             let label = format!("{nm:.0}");
-            p.text(px, &label, 12.0, x + 3.0, y - 3.0, p.glow[5], Align::Left);
+            p.text(px, &label, TEXT, x + 3.0, y - 3.0, p.glow[4], Align::Left);
         }
         nm += RING_NM;
     }
@@ -497,8 +505,8 @@ fn draw_scope(px: &mut Pixmap, p: &Palette, view: &View) {
         let (a, z) = (polar(b, SCOPE_R), polar(b + 180.0, SCOPE_R));
         line(px, a, z, 1.0, p.glow[2], 255, None);
     }
-    // Bezel: the edge ring with compass bearing ticks, every 30 degrees
-    // labeled, and north marked outside the ring.
+    // Bezel: the edge ring with compass bearing ticks, the cardinal points
+    // named, and north marked outside the ring.
     circle(px, SCOPE_R, 2.0, p.glow[7]);
     for deg in (0..360).step_by(5) {
         let len = match deg {
@@ -516,14 +524,11 @@ fn draw_scope(px: &mut Pixmap, p: &Palette, view: &View) {
             255,
             None,
         );
-        if deg % 30 == 0 {
-            let (x, y) = polar(b, SCOPE_R - 24.0);
-            let (label, size, c) = match deg {
-                0 => ("N".to_string(), 14.0, p.hot),
-                _ => (format!("{deg:03}"), 11.0, p.glow[5]),
-            };
-            p.text(px, &label, size, x, y + size / 2.8, c, Align::Center);
-        }
+    }
+    for (deg, label) in [(0.0, "N"), (90.0, "E"), (180.0, "S"), (270.0, "W")] {
+        let (x, y) = polar(view.turn(deg), SCOPE_R - 26.0);
+        let c = if deg == 0.0 { p.hot } else { p.glow[6] };
+        p.text(px, label, TEXT, x, y + TEXT / 2.8, c, Align::Center);
     }
     let north = view.turn(0.0);
     let mut pb = PathBuilder::new();
@@ -601,7 +606,7 @@ fn draw_map(px: &mut Pixmap, p: &Palette, view: &View, scope: &Mask) {
     }
     for (name, pos) in AIRPORTS {
         let (x, y) = view.project_map(*pos);
-        p.text(px, name, 12.0, x - 10.0, y + 18.0, p.glow[6], Align::Right);
+        p.text(px, name, TEXT, x - 10.0, y + 24.0, p.glow[6], Align::Right);
     }
 }
 
@@ -667,14 +672,8 @@ fn draw_track(
     let ice = is_icelandair(&ac.ident) && !ac.emergency;
     // Brightest just after the beam passes, fading until the next pass.
     // Icelandair stays near full brightness all the way round.
-    let bearing = (x - C).atan2(C - y).to_degrees().rem_euclid(360.0);
-    let since = (beam - bearing).rem_euclid(360.0) / 360.0;
-    let fade = 1.0 - if ice { 0.25 } else { 0.6 } * since;
-    let base = match (ac.emergency, ice) {
-        (true, _) => p.alert,
-        (_, true) => GOLD,
-        _ => p.phosphor,
-    };
+    let fade = fade((x, y), beam, ice);
+    let base = base_color(p, ac);
     let lit = mix(p.backdrop, base, fade);
 
     if ac.alt.is_none() && !ac.emergency {
@@ -733,27 +732,83 @@ fn draw_track(
         dot(px, (x, y), 6.0, base, (110.0 * fade) as u8);
         target(px, (x, y), mix(lit, Rgb(255, 255, 255), 0.4 * fade));
     }
+}
 
-    // Data block behind the aircraft, clear of its velocity vector, unless
-    // that side runs off the scope.
+/// How brightly the sweep has left what's at (`x`, `y`): 1 just after the
+/// beam passes, fading until the next pass, though less for Icelandair.
+fn fade((x, y): (f32, f32), beam: f32, ice: bool) -> f32 {
+    let bearing = (x - C).atan2(C - y).to_degrees().rem_euclid(360.0);
+    let since = (beam - bearing).rem_euclid(360.0) / 360.0;
+    1.0 - if ice { 0.25 } else { 0.6 } * since
+}
+
+fn base_color(p: &Palette, ac: &adsb::Aircraft) -> Rgb {
+    match (ac.emergency, is_icelandair(&ac.ident)) {
+        (true, _) => p.alert,
+        (_, true) => GOLD,
+        _ => p.phosphor,
+    }
+}
+
+/// Where a label's text is: left, top, right and bottom edges.
+type Area = (f32, f32, f32, f32);
+
+fn overlap(a: Area, b: Area) -> bool {
+    a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3
+}
+
+/// The data block: callsign, then altitude and speed. It goes behind the
+/// aircraft, clear of its velocity vector, or on the other side if that's
+/// off the screen or `taken` by another block. With room on neither, an
+/// ordinary aircraft goes without; at this size, blocks on top of each other
+/// couldn't be read anyway.
+fn draw_label(
+    px: &mut Pixmap,
+    p: &Palette,
+    view: &View,
+    ac: &adsb::Aircraft,
+    pos: (f32, f32),
+    beam: f32,
+    taken: &mut Vec<Area>,
+) {
+    let ice = is_icelandair(&ac.ident);
+    if ac.alt.is_none() && !ac.emergency {
+        return;
+    }
+    let (x, y) = view.project(pos);
+    let data = data_line(ac, &p.theme.font);
+    let width = |s: &str| text_width(&p.theme.font, s, TEXT);
+    let w = width(&ac.ident).max(width(&data));
+    // The callsign's baseline, with both lines kept on the screen.
+    let ly = (y - 6.0).clamp(TEXT, SIZE as f32 - 1.3 * TEXT);
+    let area = |right: bool| {
+        let left = if right { x + 16.0 } else { x - 16.0 - w };
+        (left, ly - 0.7 * TEXT, left + w, ly + TEXT)
+    };
+    let fits = |a: Area| a.0 >= 4.0 && a.2 <= SIZE as f32 - 4.0;
     let heading_right = ac
         .track
         .is_some_and(|t| view.turn(t).to_radians().sin() > 0.0);
-    let right = match (x < C - 120.0, x > C + 120.0) {
-        (true, _) => true,
-        (_, true) => false,
-        _ => !heading_right,
+    let sides = [!heading_right, heading_right].map(|right| (right, area(right)));
+    let free = sides
+        .iter()
+        .find(|(_, a)| fits(*a) && !taken.iter().any(|t| overlap(*a, *t)));
+    let (right, area) = match free {
+        Some(side) => *side,
+        None if ice || ac.emergency => *sides.iter().find(|(_, a)| fits(*a)).unwrap_or(&sides[0]),
+        None => return,
     };
+    taken.push(area);
+
     let (lx, align) = if right {
-        (x + 16.0, Align::Left)
+        (area.0, Align::Left)
     } else {
-        (x - 16.0, Align::Right)
+        (area.2, Align::Right)
     };
-    let ly = y - 12.0;
     line(
         px,
-        (x + if right { 5.0 } else { -5.0 }, y - 5.0),
-        (lx, ly + 3.0),
+        (x + if right { 5.0 } else { -5.0 }, y - 3.0),
+        (lx + if right { -3.0 } else { 3.0 }, ly - 4.0),
         1.0,
         p.glow[6],
         255,
@@ -764,16 +819,13 @@ fn draw_track(
         (_, true) => GOLD,
         _ => p.hot,
     };
-    p.text(px, &ac.ident, 14.0, lx, ly, ident_color, align);
-    p.text(
-        px,
-        &data_line(ac, &p.theme.font),
-        12.0,
-        lx,
-        ly + 14.0,
-        lit,
-        align,
+    let lit = mix(
+        p.backdrop,
+        base_color(p, ac),
+        fade((x, y), beam, ice && !ac.emergency),
     );
+    p.text(px, &ac.ident, TEXT, lx, ly, ident_color, align);
+    p.text(px, &data, TEXT, lx, ly + 0.95 * TEXT, lit, align);
 }
 
 /// A square target symbol, the mark for ordinary traffic.
@@ -848,39 +900,28 @@ fn data_line(ac: &adsb::Aircraft, font: &ab_glyph::FontVec) -> String {
     format!("{alt}{trend}{gs}")
 }
 
+/// The corners `draw_hud` writes in, for labels to keep out of.
+fn hud_areas(movements: usize) -> Vec<Area> {
+    let s = SIZE as f32;
+    let mut areas = vec![(0.0, 0.0, 115.0, 46.0), (s - 85.0, 0.0, s, 30.0)];
+    let bottom = [(s - 130.0, s - 56.0, s, s), (0.0, s - 56.0, 130.0, s)];
+    areas.extend(bottom.into_iter().take(movements));
+    areas
+}
+
+/// The corners outside the scope: the target count (or the state of the
+/// link) and the time along the top, movements along the bottom.
 #[allow(clippy::too_many_arguments)]
 fn draw_hud(
     px: &mut Pixmap,
     p: &Palette,
     status: Status,
     airborne: usize,
-    icelandair: usize,
     movements: &[(runways::Movement, &str)],
     utc: DateTime<Utc>,
     up: Duration,
 ) {
-    let (l, r, t, b) = (12.0, SIZE as f32 - 12.0, 22.0, SIZE as f32 - 12.0);
-    p.text(px, "SURV RADAR", 14.0, l, t, p.glow[9], Align::Left);
-    p.text(px, "BIKF  BIRK", 12.0, l, t + 16.0, p.glow[5], Align::Left);
-    p.text(
-        px,
-        &utc.format("%H:%M:%SZ").to_string(),
-        14.0,
-        r,
-        t,
-        p.glow[9],
-        Align::Right,
-    );
-    p.text(
-        px,
-        &utc.format("%d %b").to_string().to_uppercase(),
-        12.0,
-        r,
-        t + 16.0,
-        p.glow[5],
-        Align::Right,
-    );
-
+    let (l, r, t, b) = (10.0, SIZE as f32 - 10.0, 24.0, SIZE as f32 - 10.0);
     let blink = (up.as_millis() / 500).is_multiple_of(2);
     let (label, c) = match status {
         Status::Live => (format!("TGT {airborne:02}"), p.glow[9]),
@@ -890,21 +931,20 @@ fn draw_hud(
         ),
         Status::NoLink => ("NO LINK".into(), if blink { p.alert } else { p.backdrop }),
     };
-    p.text(px, &label, 14.0, l, b - 16.0, c, Align::Left);
-    p.text(px, "ADSB.FI", 12.0, l, b, p.glow[5], Align::Left);
-    if status == Status::Live && icelandair > 0 {
-        p.text(
-            px,
-            &format!("ICE {icelandair:02}"),
-            14.0,
-            l,
-            b - 32.0,
-            GOLD,
-            Align::Left,
-        );
-    }
-    // Arrivals and departures stack up from above the range readout.
-    for (i, (m, ident)) in movements.iter().enumerate() {
+    p.text(px, &label, TEXT, l, t, c, Align::Left);
+    p.text(
+        px,
+        "ADSB.FI",
+        FINE_PRINT,
+        l,
+        t + 18.0,
+        p.glow[5],
+        Align::Left,
+    );
+    let time = utc.format("%H:%MZ").to_string();
+    p.text(px, &time, TEXT, r, t, p.glow[9], Align::Right);
+
+    for ((m, ident), (x, align)) in movements.iter().zip([(r, Align::Right), (l, Align::Left)]) {
         let kind = match m.kind {
             runways::Kind::Arrival => "ARR",
             runways::Kind::Departure => "DEP",
@@ -914,34 +954,10 @@ fn draw_hud(
         } else {
             p.glow[8]
         };
-        p.text(
-            px,
-            &format!("{kind} {ident} {} {}", m.airport, m.runway),
-            12.0,
-            r,
-            b - 36.0 - i as f32 * 15.0,
-            c,
-            Align::Right,
-        );
+        let runway = format!("{} {}", m.airport, m.runway);
+        p.text(px, &format!("{kind} {ident}"), TEXT, x, b, c, align);
+        p.text(px, &runway, TEXT, x, b - TEXT, c, align);
     }
-    p.text(
-        px,
-        &format!("RNG {RANGE_NM:.0} NM"),
-        14.0,
-        r,
-        b - 16.0,
-        p.glow[9],
-        Align::Right,
-    );
-    p.text(
-        px,
-        &format!("{:.0} NM RINGS", RING_NM),
-        12.0,
-        r,
-        b,
-        p.glow[5],
-        Align::Right,
-    );
 }
 
 /// Darkens every third row a little, like the raster of an old CRT.
@@ -1322,5 +1338,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn labels_make_way_for_each_other() {
+        let theme = Theme::fallback();
+        let text = RefCell::new(TextCache::default());
+        let p = Palette::new(&theme, &text);
+        let view = View::new(CENTER, 0.0);
+        let mut px = Pixmap::new(SIZE, SIZE).unwrap();
+        let mut taken = Vec::new();
+        let mut label = |ident: &str, emergency: bool| {
+            let ac = adsb::Aircraft {
+                hex: ident.into(),
+                ident: ident.into(),
+                lat: CENTER.0,
+                lon: CENTER.1,
+                alt: Some(3000),
+                gs: Some(180.0),
+                track: Some(90.0),
+                vrate: None,
+                emergency,
+                fixed_at: Stamp::now(),
+            };
+            draw_label(&mut px, &p, &view, &ac, CENTER, 0.0, &mut taken);
+            taken.clone()
+        };
+        // Behind the first, heading right; on the other side for the next.
+        assert!(label("ABC1", false)[0].2 < C);
+        let two = label("ABC2", false);
+        assert!(two[1].0 > C && !overlap(two[0], two[1]));
+        assert_eq!(label("ABC3", false).len(), 2, "no room, so no label");
+        // These are always named.
+        assert_eq!(label("ICE614", false).len(), 3);
+        assert_eq!(label("ABC4", true).len(), 4);
     }
 }
