@@ -152,38 +152,59 @@ impl Sender {
 fn run(shared: &Shared) {
     let mut log = Log::default();
     loop {
-        let mut panel = match Panel::open() {
-            Ok(p) => p,
-            Err(e) => {
-                log.error(format!("{e:#}"));
-                thread::sleep(RETRY);
-                continue;
-            }
-        };
-        log.info(format!("connected to screen (PM={})", panel.pm));
-        set_connected(shared, true);
-
-        let mut clocks = (Stamp::now(), Instant::now());
-        loop {
-            let frame = next_frame(shared);
-
-            let now = (Stamp::now(), Instant::now());
-            let boot = now.0 - clocks.0;
-            if boot.saturating_sub(now.1 - clocks.1) > WAKE_GAP {
-                log.info("woke from sleep; reconnecting".into());
-                break;
-            }
-            clocks = now;
-
-            if let Some(frame) = frame
-                && let Err(e) = transmit(shared, frame, |bytes| panel.send(bytes))
-            {
-                log.error(format!("{e:#}; reconnecting"));
-                break;
-            }
-        }
-        set_connected(shared, false);
+        let pause = connect(shared, &mut log, || {
+            let mut panel = Panel::open()?;
+            Ok((panel.pm, move |bytes: &[u8]| panel.send(bytes)))
+        });
+        thread::sleep(pause);
     }
+}
+
+/// Opens the panel and keeps it fed until the connection has to be made
+/// again. Returns how long to wait before that: a failure is retried at
+/// most once per `RETRY`, whether it was opening the panel that failed or
+/// one that opens but won't take frames.
+fn connect<S: FnMut(&[u8]) -> anyhow::Result<()>>(
+    shared: &Shared,
+    log: &mut Log,
+    open: impl FnOnce() -> anyhow::Result<(u8, S)>,
+) -> Duration {
+    let started = Instant::now();
+    let (pm, mut send) = match open() {
+        Ok(panel) => panel,
+        Err(e) => {
+            log.error(format!("{e:#}"));
+            return RETRY;
+        }
+    };
+    set_connected(shared, true);
+
+    let mut announced = false;
+    let mut clocks = (Stamp::now(), Instant::now());
+    let pause = loop {
+        let frame = next_frame(shared);
+
+        let now = (Stamp::now(), Instant::now());
+        let boot = now.0 - clocks.0;
+        if boot.saturating_sub(now.1 - clocks.1) > WAKE_GAP {
+            log.info("woke from sleep; reconnecting".into());
+            break Duration::ZERO;
+        }
+        clocks = now;
+
+        let Some(frame) = frame else { continue };
+        if let Err(e) = transmit(shared, frame, &mut send) {
+            log.error(format!("{e:#}; reconnecting"));
+            break RETRY.saturating_sub(started.elapsed());
+        }
+        // Only once it takes a frame, so one that opens but never does
+        // logs its error once rather than on every try.
+        if !std::mem::replace(&mut announced, true) {
+            log.info(format!("connected to screen (PM={pm})"));
+        }
+    };
+    set_connected(shared, false);
+    pause
 }
 
 fn transmit(
@@ -362,5 +383,42 @@ mod tests {
             "keepalive"
         );
         assert!(dismissed.sent_at().is_none());
+    }
+
+    #[test]
+    fn a_panel_that_wont_take_frames_is_retried_at_the_same_pace_as_a_missing_one() {
+        let sender = Sender::default();
+        let mut log = Log::default();
+        let missing = connect(&sender.shared, &mut log, || {
+            Err::<(u8, fn(&[u8]) -> anyhow::Result<()>), _>(anyhow::anyhow!("not found"))
+        });
+        assert_eq!(missing, RETRY);
+
+        // `accepted` frames go through before one fails.
+        for accepted in [0, 2] {
+            let frames = sender.clone();
+            let publisher = thread::spawn(move || {
+                let connection = loop {
+                    match frames.connection() {
+                        Some(connection) => break connection,
+                        None => thread::sleep(Duration::from_millis(1)),
+                    }
+                };
+                while frames.publish(connection, b"frame", None) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            });
+            let mut left = accepted;
+            let pause = connect(&sender.shared, &mut log, || {
+                Ok((4, move |_: &[u8]| {
+                    anyhow::ensure!(left > 0, "stalled");
+                    left -= 1;
+                    Ok(())
+                }))
+            });
+            publisher.join().unwrap();
+            assert!(pause > RETRY / 2 && pause <= RETRY, "{pause:?}");
+            assert!(sender.connection().is_none());
+        }
     }
 }
