@@ -6,27 +6,26 @@
 //! playing, so it's treated with care: only a few schemes, a size cap on
 //! the download and a cap on the picture's dimensions.
 
-use std::io::Read;
+use std::io::{Cursor, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine;
+use image::{ImageFormat, ImageReader, Limits};
 use tiny_skia::{
-    FilterQuality, GradientStop, LinearGradient, Paint, Pixmap, PixmapPaint, Point, Rect,
+    FilterQuality, GradientStop, IntSize, LinearGradient, Paint, Pixmap, PixmapPaint, Point, Rect,
     SpreadMode, Transform,
 };
-use zune_jpeg::JpegDecoder;
-use zune_jpeg::zune_core::bytestream::ZCursor;
-use zune_jpeg::zune_core::colorspace::ColorSpace;
-use zune_jpeg::zune_core::options::DecoderOptions;
 
 use crate::render::SIZE;
 
 /// The most art we'll download or read.
 const MAX_BYTES: u64 = 10 * 1024 * 1024;
 /// The largest picture we'll decode, either way.
-const MAX_SIDE: usize = 2048;
+const MAX_SIDE: u32 = 2048;
+/// Room to decode one that size at 16 bits a channel.
+const MAX_ALLOC: u64 = 64 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// Where the shade over the bottom starts, as a share of the height, and
 /// how dark it gets at the bottom edge.
@@ -104,43 +103,33 @@ fn fetch(url: &str) -> Result<Vec<u8>> {
     bail!("art at {url:?}, which isn't a file, data or web URL")
 }
 
-/// Decodes a JPEG or PNG, told apart by their first bytes.
+/// Decodes a JPEG, PNG or WebP, told apart by their first bytes.
 fn decode(bytes: &[u8]) -> Result<Pixmap> {
-    if bytes.starts_with(&[0xFF, 0xD8]) {
-        // RGB, made RGBA here: the decoder's own RGBA comes out wrong for
-        // CMYK art (which Adobe tools export).
-        let options = DecoderOptions::default()
-            .jpeg_set_out_colorspace(ColorSpace::RGB)
-            .set_max_width(MAX_SIDE)
-            .set_max_height(MAX_SIDE);
-        let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
-        let rgb = decoder.decode().map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let (w, h) = decoder.dimensions().context("JPEG without dimensions")?;
-        ensure!(rgb.len() == w * h * 3, "JPEG of the wrong size");
-        // Opaque, so it's already premultiplied.
-        let rgba = rgb
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .flat_map(|&[r, g, b]| [r, g, b, 255])
-            .collect();
-        let size = tiny_skia::IntSize::from_wh(w as u32, h as u32).context("an empty JPEG")?;
-        return Pixmap::from_vec(rgba, size).context("JPEG of the wrong size");
+    let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    // What players and web pages use; the other formats the image crate is
+    // built with are for `cooler-lcd image`.
+    ensure!(
+        matches!(
+            reader.format(),
+            Some(ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP)
+        ),
+        "art that's not JPEG, PNG or WebP"
+    );
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
+    limits.max_alloc = Some(MAX_ALLOC);
+    reader.limits(limits);
+    let mut rgba = reader.decode()?.into_rgba8();
+    // Premultiplied, as tiny-skia has it.
+    for p in rgba.as_mut().as_chunks_mut::<4>().0 {
+        let alpha = p[3] as u16;
+        for channel in &mut p[..3] {
+            *channel = ((*channel as u16 * alpha + 127) / 255) as u8;
+        }
     }
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        // Width and height in the header chunk, ahead of decoding it all.
-        let side = |at: usize| {
-            bytes
-                .get(at..at + 4)
-                .map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)
-        };
-        ensure!(
-            side(16) <= MAX_SIDE && side(20) <= MAX_SIDE,
-            "a PNG over {MAX_SIDE} pixels"
-        );
-        return Pixmap::decode_png(bytes).context("decoding PNG");
-    }
-    bail!("art that's neither JPEG nor PNG")
+    let size = IntSize::from_wh(rgba.width(), rgba.height()).context("an empty picture")?;
+    Pixmap::from_vec(rgba.into_raw(), size).context("a picture of the wrong size")
 }
 
 /// `art` scaled to cover the screen, centered and cropped, on black (for
@@ -399,5 +388,24 @@ mod tests {
     fn decodes_file_url_paths() {
         assert_eq!(percent_decode("/tmp/a%20b%C3%A9.jpg"), "/tmp/a bé.jpg");
         assert_eq!(percent_decode("/100%"), "/100%");
+    }
+
+    #[test]
+    fn decodes_webp_and_png_with_transparency() {
+        let art = image::RgbaImage::from_pixel(8, 8, image::Rgba([200, 100, 0, 128]));
+        for format in [ImageFormat::WebP, ImageFormat::Png] {
+            let mut bytes = Cursor::new(Vec::new());
+            art.write_to(&mut bytes, format).unwrap();
+            let p = decode(bytes.get_ref()).unwrap().pixel(4, 4).unwrap();
+            // Premultiplied: the color at half strength.
+            assert_eq!(
+                (p.red(), p.green(), p.blue(), p.alpha()),
+                (100, 50, 0, 128),
+                "{format:?}"
+            );
+        }
+        let mut gif = Cursor::new(Vec::new());
+        art.write_to(&mut gif, ImageFormat::Gif).unwrap();
+        assert!(decode(gif.get_ref()).is_err(), "not a format for covers");
     }
 }
