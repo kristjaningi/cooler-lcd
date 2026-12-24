@@ -1,4 +1,4 @@
-//! A dim clock shown while nobody is at the desktop, in place of the
+//! A dim clock and date shown while nobody is at the desktop, in place of the
 //! carousel: no usage numbers on display and no radar traffic fetched.
 
 use chrono::{DateTime, Local};
@@ -12,29 +12,34 @@ use crate::theme::{Rgb, Theme, luma};
 const BLACK: Rgb = Rgb(0, 0, 0);
 
 pub struct Away {
-    time: Option<String>,
+    /// The time and the date.
+    shown: Option<(String, String)>,
 }
 
 impl Away {
     pub fn new() -> Self {
-        Self { time: None }
+        Self { shown: None }
     }
 }
 
 impl Screen for Away {
     fn update(&mut self, now: DateTime<Local>) -> bool {
-        let time = Some(now.format("%H:%M").to_string());
-        let changed = self.time != time;
-        self.time = time;
+        let date = now.format("%a %-d %b").to_string().to_uppercase();
+        let shown = Some((now.format("%H:%M").to_string(), date));
+        let changed = self.shown != shown;
+        self.shown = shown;
         changed
     }
 
     fn draw(&self, px: &mut Pixmap, theme: &Theme) {
         fill(px, BLACK);
-        if let Some(time) = &self.time {
+        if let Some((time, date)) = &self.shown {
             let c = SIZE as f32 / 2.0;
             let dim = clock_color(theme.foreground, theme.background);
-            text(px, &theme.font, time, 110.0, c, c + 38.0, dim);
+            text(px, &theme.font, time, 150.0, c, c + 28.0, dim);
+            // Fainter still: the clock is what anyone looks for.
+            let faint = mix(BLACK, dim, 0.65);
+            text(px, &theme.font, date, 36.0, c, c + 88.0, faint);
         }
     }
 }

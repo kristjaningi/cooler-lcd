@@ -41,8 +41,9 @@ pub struct Readings {
     pub gpu_load: Option<f32>,
     /// Used and total bytes.
     pub mem: Option<(u64, u64)>,
-    /// Watts.
+    /// Watts, and the most the GPU is set to draw.
     pub gpu_power: Option<f32>,
+    pub gpu_power_limit: Option<f32>,
 }
 
 /// One history sample: when, and the CPU and GPU temperature then. Timed
@@ -248,7 +249,9 @@ impl Probe {
             return;
         };
         r.gpu_load = gpu.utilization_rates().ok().map(|u| u.gpu as f32 / 100.0);
-        r.gpu_power = gpu.power_usage().ok().map(|mw| mw as f32 / 1000.0);
+        let watts = |mw: u32| mw as f32 / 1000.0;
+        r.gpu_power = gpu.power_usage().ok().map(watts);
+        r.gpu_power_limit = gpu.enforced_power_limit().ok().map(watts);
     }
 
     /// Fraction of CPU time busy since the last poll; none on the first.
@@ -431,6 +434,7 @@ mod tests {
             gpu_load: Some(0.3),
             mem: Some((10, 20)),
             gpu_power: Some(80.0),
+            gpu_power_limit: Some(300.0),
         };
         let mut sensors = Sensors {
             shared: shared.clone(),

@@ -12,14 +12,16 @@ use chrono::{DateTime, Local};
 use tiny_skia::Pixmap;
 
 use super::Screen;
-use crate::draw::{Align, arc, ellipsize, fill, mix, rounded_rect, text, text_aligned, wrap};
+use crate::draw::{
+    Align, arc, ellipsize, fill, mix, rounded_rect, text, text_aligned, tile_color, wedge, wrap,
+};
 use crate::render::SIZE;
 use crate::theme::{Rgb, Theme};
 
 const MARGIN: f32 = 28.0;
-const TITLE_SIZE: f32 = 40.0;
+const TITLE_SIZE: f32 = 46.0;
 const TITLE_LINES: usize = 2;
-const ARTIST_SIZE: f32 = 30.0;
+const ARTIST_SIZE: f32 = 34.0;
 /// The artist's baseline, clear of the bar along the bottom edge.
 const ARTIST_BASELINE: f32 = SIZE as f32 - 30.0;
 const WHITE: Rgb = Rgb(255, 255, 255);
@@ -154,15 +156,40 @@ fn title_lines(theme: &Theme, title: &str, width: f32) -> Vec<String> {
 /// art would be.
 fn no_art(px: &mut Pixmap, theme: &Theme) {
     fill(px, theme.background);
-    let (cx, cy) = (SIZE as f32 / 2.0, 190.0);
-    let vinyl = mix(theme.background, BLACK, 0.5);
-    arc(px, cx, cy, 80.0, 0.0, 360.0, 160.0, vinyl, false);
-    let groove = mix(vinyl, theme.muted, 0.35);
-    for r in (60..=150).step_by(15) {
-        arc(px, cx, cy, r as f32, 0.0, 360.0, 1.5, groove, false);
+    // Large enough to run off the panel, like art cropped close.
+    let (cx, cy, r) = (300.0, 170.0, 250.0);
+    // Records are black whatever the theme.
+    let vinyl = mix(
+        BLACK,
+        tile_color(theme),
+        if theme.light { 0.15 } else { 0.55 },
+    );
+    let disc = |px: &mut Pixmap, r: f32, color| arc(px, cx, cy, r / 2.0, 0.0, 360.0, r, color);
+    disc(px, r, vinyl);
+    // Light catching the grooves on opposite sides, strongest mid-beam.
+    for from in [205.0, 25.0] {
+        for (inset, light) in [(0.0, 0.05), (9.0, 0.05), (16.0, 0.05)] {
+            let glint = mix(vinyl, WHITE, light + inset / 200.0);
+            let (start, sweep) = (from + inset, 46.0 - 2.0 * inset);
+            wedge(px, (cx, cy), (92.0, r - 8.0), start, sweep, glint);
+        }
     }
-    arc(px, cx, cy, 20.0, 0.0, 360.0, 40.0, theme.accent, false);
-    arc(px, cx, cy, 3.0, 0.0, 360.0, 6.0, vinyl, false);
+    let groove = mix(vinyl, BLACK, 0.45);
+    for r in (104..240).step_by(17) {
+        arc(px, cx, cy, r as f32, 0.0, 360.0, 2.0, groove);
+    }
+    disc(px, 84.0, theme.accent);
+    arc(
+        px,
+        cx,
+        cy,
+        66.0,
+        0.0,
+        360.0,
+        2.5,
+        mix(theme.accent, BLACK, 0.25),
+    );
+    disc(px, 11.0, vinyl);
     art::shade(px);
 }
 
@@ -170,17 +197,7 @@ fn no_art(px: &mut Pixmap, theme: &Theme) {
 /// any art.
 fn paused(px: &mut Pixmap) {
     let (cx, cy, r) = (SIZE as f32 - 52.0, 52.0, 30.0);
-    arc(
-        px,
-        cx,
-        cy,
-        r / 2.0,
-        0.0,
-        360.0,
-        r,
-        mix(BLACK, WHITE, 0.12),
-        false,
-    );
+    arc(px, cx, cy, r / 2.0, 0.0, 360.0, r, mix(BLACK, WHITE, 0.12));
     for dx in [-9.0, 3.0] {
         rounded_rect(px, cx + dx, cy - 12.0, 6.0, 24.0, 2.0, WHITE);
     }

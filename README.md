@@ -22,19 +22,21 @@ scripts and keybindings. You can use it in place of TRCC.
   <tr>
     <td valign="top" width="50%">
       <p align="center">
-        <img src="docs/dashboard.jpg" width="360" alt="Clock, CPU and GPU gauges and ten minutes of temperature history">
+        <img src="docs/dashboard.jpg" width="360" alt="Clock and date over CPU and GPU temperatures with their trends, memory use and GPU power">
       </p>
-      <b><code>dashboard</code></b> shows the time, date, memory use and GPU
-      power. Each gauge pairs temperature on the outer ring with load on
-      the inner ring. The chart tracks both temperatures over ten minutes.
+      <b><code>dashboard</code></b> shows the time and date, CPU and GPU
+      temperatures, memory use and GPU power. Each temperature has its load
+      above it and its last ten minutes below. Its tile turns yellow at 70°
+      and red at 80°.
     </td>
     <td valign="top" width="50%">
       <p align="center">
-        <img src="docs/usage.jpg" width="360" alt="Claude Code session usage at 64% with weekly limits and other agents below">
+        <img src="docs/usage.jpg" width="360" alt="Claude session usage at 72% with its weekly limits and other agents below">
       </p>
       <b><code>usage</code></b> puts your most-used agent first, with the
       percentage spent and time until reset. The notch on the bar shows
-      where you'd be at an even pace. Other limits and agents follow below.
+      where you'd be at an even pace. Other limits and agents follow below,
+      each tile filled as far as its limit is used.
     </td>
   </tr>
 </table>
@@ -146,7 +148,7 @@ next scheduled change or `night auto`.
 ### Timers
 
 <p align="center">
-  <img src="docs/timer.jpg" width="240" alt="Countdown ring with 1 minute 14 seconds remaining and a finish time of 00:26">
+  <img src="docs/timer.jpg" width="240" alt="Countdown ring with 17 minutes 14 seconds remaining and a finish time under it">
 </p>
 
 ```sh
@@ -200,10 +202,11 @@ the file once the service accepts it.
 - **Timers** pause rotation and hold new alerts until they end. Messages
   and images can cover a timer. `next` dismisses the overlay while the
   timer keeps counting. When the timer expires, it clears the overlay.
-- **Away mode** shows a dim clock when Hyprland locks or all monitors turn
-  off. Timed messages, timed images and running timers remain visible.
-  Held content and expired timers wait behind the clock. You can dismiss
-  them with `next`, but screen changes wait until you return.
+- **Away mode** shows a dim clock and date when Hyprland locks or all
+  monitors turn off. Timed messages, timed images and running timers
+  remain visible. Held content and expired timers wait behind the clock.
+  You can dismiss them with `next`, but screen changes wait until you
+  return.
 
 ## Data sources
 

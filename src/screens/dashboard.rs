@@ -1,8 +1,9 @@
 //! The dashboard, built for reading from across the desk: the clock and
-//! date, a ring gauge each for the CPU and GPU (temperature outside, load
-//! inside), and the last ten minutes of temperatures as a chart. The CPU is
-//! drawn in the accent color and the GPU in cyan throughout, so the chart's
-//! lines match the rings.
+//! date, then a tile each for the CPU and GPU with the temperature as large
+//! as fits, the load above it and the last ten minutes of temperatures
+//! running along the bottom. Memory and GPU power share the last row. The
+//! CPU is drawn in the accent color and the GPU in cyan throughout; a hot
+//! one turns its whole tile yellow, then red.
 
 use chrono::{DateTime, Local};
 use tiny_skia::Pixmap;
@@ -10,7 +11,10 @@ use tiny_skia::Pixmap;
 use super::Screen;
 use super::sensors::{HISTORY, Readings, Sample, Sensors};
 use crate::clock::Stamp;
-use crate::draw::{Align, arc, fill, mix, rounded_rect, sparkline, text, text_aligned, text_width};
+use crate::draw::{
+    Align, EDGE, FLOOR, GAP, Tile, bar, caption_color, fill, fit_size, mix, text_aligned,
+    text_width, tile_color,
+};
 use crate::render::SIZE;
 use crate::theme::{Rgb, Theme};
 
@@ -19,26 +23,26 @@ use crate::theme::{Rgb, Theme};
 const HOT: f32 = 85.0;
 const COOL: f32 = 75.0;
 
-const MARGIN: f32 = 24.0;
-const RING_Y: f32 = 236.0;
-const RING_XS: [f32; 2] = [128.0, 352.0];
-const RING_R: f32 = 84.0;
-const RING_W: f32 = 16.0;
-const LOAD_R: f32 = 62.0;
-const LOAD_W: f32 = 7.0;
-/// The rings open at the bottom: they start at 135° and run 270° round.
-const RING_START: f32 = 135.0;
-const RING_SWEEP: f32 = 270.0;
-/// A full temperature ring.
-const MAX_TEMP: f32 = 100.0;
-const CHART_Y: f32 = 352.0;
-const CHART_H: f32 = 106.0;
-/// The gauges' names and loads, and the readings above the chart.
-const CAPTION_SIZE: f32 = 28.0;
-/// The time the chart spans, there to be found rather than noticed.
-const SPAN_SIZE: f32 = 24.0;
-/// Between a reading's name and its value.
-const CAPTION_GAP: f32 = 12.0;
+const RIGHT: f32 = SIZE as f32 - EDGE;
+/// Two tiles side by side.
+const TILE_W: f32 = (RIGHT - EDGE - GAP) / 2.0;
+const PAD: f32 = 18.0;
+const CLOCK_SIZE: f32 = 128.0;
+const CLOCK_BASELINE: f32 = 98.0;
+const DATE_SIZE: f32 = 36.0;
+/// The CPU and GPU tiles.
+const TEMPS_Y: f32 = 120.0;
+const TEMPS_H: f32 = 238.0;
+const TEMP_SIZE: f32 = 120.0;
+/// The memory and power tiles, under them.
+const METERS_Y: f32 = TEMPS_Y + TEMPS_H + GAP;
+const METERS_H: f32 = FLOOR - METERS_Y;
+const CAPTION_SIZE: f32 = 30.0;
+const VALUE_SIZE: f32 = 40.0;
+const LOAD_H: f32 = 8.0;
+const METER_H: f32 = 12.0;
+/// The least the trend spans top to bottom, in °C, so noise stays flat.
+const TREND_SPAN: f32 = 14.0;
 /// Chart points per history, so it's redrawn when a line visibly moves.
 const CHART_STEPS: usize = 60;
 
@@ -52,7 +56,9 @@ struct Content {
     temps: [Option<i32>; 2],
     loads: [Option<u32>; 2],
     mem: Option<u32>,
+    /// Watts, and the percentage of the GPU's limit that is.
     power: Option<u32>,
+    power_share: Option<u32>,
     /// CPU and GPU temperature history, `CHART_STEPS` buckets old to new.
     chart: [Vec<Option<i32>>; 2],
 }
@@ -86,6 +92,11 @@ impl Screen for Dashboard {
             loads: [percent(r.cpu_load), percent(r.gpu_load)],
             mem: percent(r.mem.map(|(used, total)| used as f32 / total.max(1) as f32)),
             power: r.gpu_power.map(|w| w.round() as u32),
+            power_share: percent(
+                r.gpu_power
+                    .zip(r.gpu_power_limit.filter(|&limit| limit > 0.0))
+                    .map(|(w, limit)| w / limit),
+            ),
             chart: self.sensors.with_history(|h| chart(h, Stamp::now())),
         };
         let changed = self.content.as_ref() != Some(&content);
@@ -113,140 +124,150 @@ impl Screen for Dashboard {
     fn draw(&self, px: &mut Pixmap, theme: &Theme) {
         let Some(c) = &self.content else { return };
         fill(px, theme.background);
-        let right = SIZE as f32 - MARGIN;
 
         // Clock on the left, the date stacked on the right.
-        text_aligned(
-            px,
-            &theme.font,
-            &c.time,
-            100.0,
-            MARGIN - 4.0,
-            104.0,
-            theme.foreground,
-            Align::Left,
-        );
-        text_aligned(
-            px,
-            &theme.font,
+        let mut put = |s: &str, size, x, baseline, color, align| {
+            text_aligned(px, &theme.font, s, size, x, baseline, color, align);
+        };
+        let (left, right) = (EDGE - 2.0, RIGHT - 4.0);
+        // Measured with zeros, so it stays the same size as the time changes.
+        let room = right - left - text_width(&theme.font, &c.date, DATE_SIZE) - 20.0;
+        let clock = fit_size(&theme.font, "00:00", CLOCK_SIZE, room);
+        let ink = theme.foreground;
+        put(&c.time, clock, left, CLOCK_BASELINE, ink, Align::Left);
+        let above = CLOCK_BASELINE - 46.0;
+        put(
             &c.weekday,
-            34.0,
+            DATE_SIZE,
             right,
-            60.0,
+            above,
             theme.accent,
             Align::Right,
         );
-        text_aligned(
-            px,
-            &theme.font,
+        put(
             &c.date,
-            34.0,
+            DATE_SIZE,
             right,
-            102.0,
-            theme.foreground,
+            CLOCK_BASELINE,
+            caption_color(theme),
             Align::Right,
         );
 
-        let colors = [theme.accent, theme.cyan];
-        for (i, label) in ["CPU", "GPU"].into_iter().enumerate() {
-            ring(
-                px, theme, RING_XS[i], label, c.temps[i], c.loads[i], colors[i],
+        let second = EDGE + TILE_W + GAP;
+        for (i, (x, label, color)) in [(EDGE, "CPU", theme.accent), (second, "GPU", theme.cyan)]
+            .into_iter()
+            .enumerate()
+        {
+            draw_temp(
+                px,
+                theme,
+                x,
+                label,
+                color,
+                c.temps[i],
+                c.loads[i],
+                &c.chart[i],
             );
         }
-
-        draw_chart(px, theme, c, colors);
+        let quiet = caption_color(theme);
+        let mem = c.mem.map(|m| format!("{m}%"));
+        draw_meter(px, theme, EDGE, "RAM", mem, c.mem, quiet);
+        let power = c.power.map(|w| format!("{w}W"));
+        draw_meter(px, theme, second, "POWER", power, c.power_share, theme.cyan);
     }
 }
 
-/// One gauge: temperature as the outer ring and number, load as the thin
-/// inner ring and the number in the opening at the bottom.
-fn ring(
+/// A processor's tile: its name and load along the top, the temperature
+/// under them, and the trend behind the lower part, out to the edges.
+#[allow(clippy::too_many_arguments)]
+fn draw_temp(
     px: &mut Pixmap,
     theme: &Theme,
-    cx: f32,
+    x: f32,
     label: &str,
+    color: Rgb,
     temp: Option<i32>,
     load: Option<u32>,
-    color: Rgb,
+    trend: &[Option<i32>],
 ) {
-    let cy = RING_Y;
-    let track = mix(theme.background, theme.surface, 0.9);
-    arc(
-        px, cx, cy, RING_R, RING_START, RING_SWEEP, RING_W, track, false,
-    );
-    arc(
-        px, cx, cy, LOAD_R, RING_START, RING_SWEEP, LOAD_W, track, false,
-    );
-    if let Some(t) = temp {
-        let f = (t as f32 / MAX_TEMP).clamp(0.02, 1.0);
-        arc(
-            px,
-            cx,
-            cy,
-            RING_R,
-            RING_START,
-            RING_SWEEP * f,
-            RING_W,
-            color,
-            true,
-        );
-    }
-    let load_color = mix(theme.foreground, color, 0.35);
-    if let Some(l) = load {
-        let f = (l as f32 / 100.0).clamp(0.01, 1.0);
-        arc(
-            px,
-            cx,
-            cy,
-            LOAD_R,
-            RING_START,
-            RING_SWEEP * f,
-            LOAD_W,
-            load_color,
-            false,
-        );
-    }
+    let warm = temp.and_then(|t| warning(theme, t));
+    let color = warm.unwrap_or(color);
+    let base = tile_color(theme);
+    let base = warm.map_or(base, |w| mix(base, w, 0.2));
+    let tile = Tile::new(px, x, TEMPS_Y, TILE_W, TEMPS_H, base);
+    let (left, right) = (x + PAD, x + TILE_W - PAD);
 
-    text(
-        px,
-        &theme.font,
-        label,
-        CAPTION_SIZE,
-        cx,
-        cy - 20.0,
-        theme.muted,
-    );
-    let (value, value_color) = match temp {
-        Some(t) => (format!("{t}°"), temp_color(theme, t)),
-        None => ("--".into(), theme.muted),
+    let floor = TEMPS_Y + TEMPS_H;
+    let points = trend_points(trend, x, x + TILE_W, floor - 70.0, floor - 14.0);
+    tile.sparkline(px, &points, 4.0, color);
+
+    let mut put = |s: &str, size, x, baseline, color, align| {
+        text_aligned(px, &theme.font, s, size, x, baseline, color, align);
     };
-    text(
+    let caption_y = TEMPS_Y + 36.0;
+    let quiet = caption_color(theme);
+    put(label, CAPTION_SIZE, left, caption_y, quiet, Align::Left);
+    let share = load.map_or("--".into(), |l| format!("{l}%"));
+    let ink = theme.foreground;
+    put(&share, CAPTION_SIZE, right, caption_y, ink, Align::Right);
+
+    let value = temp.map_or("--".into(), |t| format!("{t}°"));
+    let size = fit_size(&theme.font, &value, TEMP_SIZE, right - left + 8.0);
+    let baseline = TEMPS_Y + 142.0;
+    let ink = if warm.is_some() { color } else { ink };
+    put(&value, size, left - 4.0, baseline, ink, Align::Left);
+
+    bar(
         px,
-        &theme.font,
-        &value,
-        50.0,
-        cx + 8.0,
-        cy + 30.0,
-        value_color,
-    );
-    let load = load.map_or("--".into(), |l| format!("{l}%"));
-    text(
-        px,
-        &theme.font,
-        &load,
-        CAPTION_SIZE,
-        cx,
-        cy + RING_R + 6.0,
-        load_color,
+        left,
+        TEMPS_Y + 50.0,
+        right - left,
+        LOAD_H,
+        load.unwrap_or(0) as f32 / 100.0,
+        color,
+        mix(base, theme.foreground, 0.1),
     );
 }
 
-/// Hot readings stand out from the rest of the screen's calm foreground.
-fn temp_color(theme: &Theme, t: i32) -> Rgb {
+/// A small tile with one reading and, when it's known how much of the most
+/// it can be that is, a bar under it.
+fn draw_meter(
+    px: &mut Pixmap,
+    theme: &Theme,
+    x: f32,
+    label: &str,
+    value: Option<String>,
+    percent: Option<u32>,
+    color: Rgb,
+) {
+    let base = tile_color(theme);
+    Tile::new(px, x, METERS_Y, TILE_W, METERS_H, base);
+    let (left, right) = (x + PAD, x + TILE_W - PAD);
+    let baseline = METERS_Y + 48.0;
+    let mut put = |s: &str, size, x, color, align| {
+        text_aligned(px, &theme.font, s, size, x, baseline, color, align);
+    };
+    put(label, CAPTION_SIZE, left, caption_color(theme), Align::Left);
+    let value = value.unwrap_or("--".into());
+    put(&value, VALUE_SIZE, right, theme.foreground, Align::Right);
+    bar(
+        px,
+        left,
+        METERS_Y + METERS_H - 16.0 - METER_H,
+        right - left,
+        METER_H,
+        percent.unwrap_or(0) as f32 / 100.0,
+        color,
+        mix(base, theme.foreground, 0.1),
+    );
+}
+
+/// The color a temperature is shown in when it's high enough to notice.
+fn warning(theme: &Theme, t: i32) -> Option<Rgb> {
     match t {
-        80.. => theme.red,
-        70.. => theme.yellow,
-        _ => theme.foreground,
+        80.. => Some(theme.red),
+        70.. => Some(theme.yellow),
+        _ => None,
     }
 }
 
@@ -260,90 +281,30 @@ fn hot_now(was_hot: bool, temp: Option<f32>) -> bool {
     }
 }
 
-/// The temperature history card: memory and GPU power along the top, the
-/// CPU and GPU lines below.
-fn draw_chart(px: &mut Pixmap, theme: &Theme, c: &Content, colors: [Rgb; 2]) {
-    let (x, w) = (MARGIN, SIZE as f32 - 2.0 * MARGIN);
-    rounded_rect(px, x, CHART_Y, w, CHART_H, 18.0, theme.surface);
-
-    let caption_y = CHART_Y + 34.0;
-    let width = |s: &str| text_width(&theme.font, s, CAPTION_SIZE);
-    let pad = 18.0;
-    let mem = c.mem.map_or("--".into(), |m| format!("{m}%"));
-    text_aligned(
-        px,
-        &theme.font,
-        "RAM",
-        CAPTION_SIZE,
-        x + pad,
-        caption_y,
-        theme.muted,
-        Align::Left,
-    );
-    text_aligned(
-        px,
-        &theme.font,
-        &mem,
-        CAPTION_SIZE,
-        x + pad + width("RAM") + CAPTION_GAP,
-        caption_y,
-        theme.foreground,
-        Align::Left,
-    );
-    let power = c.power.map_or("--".into(), |p| format!("{p}W"));
-    text_aligned(
-        px,
-        &theme.font,
-        &power,
-        CAPTION_SIZE,
-        x + w - pad,
-        caption_y,
-        theme.foreground,
-        Align::Right,
-    );
-    text_aligned(
-        px,
-        &theme.font,
-        "GPU",
-        CAPTION_SIZE,
-        x + w - pad - width(&power) - CAPTION_GAP,
-        caption_y,
-        theme.muted,
-        Align::Right,
-    );
-    text(
-        px,
-        &theme.font,
-        "10 MIN",
-        SPAN_SIZE,
-        x + w / 2.0,
-        caption_y - 1.0,
-        mix(theme.surface, theme.muted, 0.7),
-    );
-
-    // Both lines share one scale, at least 10° tall so noise stays flat.
-    let all = c.chart.iter().flatten().flatten().copied();
-    let (lo, hi) = all.fold((i32::MAX, i32::MIN), |(lo, hi), t| (lo.min(t), hi.max(t)));
-    if lo > hi {
-        return;
-    }
+/// Where a temperature history runs between `left` and `right`, its middle
+/// halfway from `top` to `floor`, on a scale of its own.
+fn trend_points(
+    series: &[Option<i32>],
+    left: f32,
+    right: f32,
+    top: f32,
+    floor: f32,
+) -> Vec<(f32, f32)> {
+    let known = || series.iter().flatten().copied();
+    let (Some(lo), Some(hi)) = (known().min(), known().max()) else {
+        return Vec::new();
+    };
     let mid = (lo + hi) as f32 / 2.0;
-    let span = ((hi - lo) as f32).max(10.0) + 4.0;
-    let (top, floor) = (caption_y + 10.0, CHART_Y + CHART_H - 10.0);
-    let (left, right) = (x + pad, x + w - pad);
-    for (series, color) in c.chart.iter().zip(colors) {
-        let points: Vec<(f32, f32)> = series
-            .iter()
-            .enumerate()
-            .filter_map(|(i, t)| {
-                let t = (*t)? as f32;
-                let px_x = left + (right - left) * i as f32 / (CHART_STEPS - 1) as f32;
-                let f = ((t - mid) / span + 0.5).clamp(0.0, 1.0);
-                Some((px_x, floor - f * (floor - top)))
-            })
-            .collect();
-        sparkline(px, &points, floor, 3.0, color);
-    }
+    let span = ((hi - lo) as f32).max(TREND_SPAN);
+    let step = (right - left) / (series.len().max(2) - 1) as f32;
+    series
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| {
+            let f = ((*t)? as f32 - mid) / span + 0.5;
+            Some((left + step * i as f32, floor - f * (floor - top)))
+        })
+        .collect()
 }
 
 /// The history in `CHART_STEPS` buckets across the last `HISTORY`, each the

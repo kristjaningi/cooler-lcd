@@ -1,11 +1,12 @@
 //! Plan usage for AI coding agents (Claude Code, Codex, ...), in type big
 //! enough to read from across the desk. The agents are ranked by how much
-//! of their headline limit is used, and the most used is the hero: its
-//! headline limit as a huge percentage over a thick bar, with the time
+//! of their headline limit is used, and the most used is the hero: a tile
+//! with its headline limit as a huge percentage over a thick bar, the time
 //! until it resets, and its plan beside its name. Its other limits and any
-//! free resets, then the other agents' headline limits, follow as one line
-//! each: name (with a count of free resets when it has some), percentage, a
-//! short bar and the time left.
+//! free resets, then the other agents' headline limits, follow as a tile
+//! each, filled from the left as far as the limit is used: name (with a
+//! count of free resets when it has some), percentage and the time left.
+//! The fewer there are, the more room the hero gets.
 //!
 //! The numbers come from Omarchy's records (see `records`); a limit that's
 //! nearly spent takes over the panel.
@@ -17,32 +18,36 @@ mod records;
 
 use super::Screen;
 use crate::draw::{
-    Align, bar, fill, mix, reset_icon, rounded_rect, text, text_aligned, text_width,
+    Align, EDGE, FLOOR, GAP, Tile, caption_color, ellipsize, fill, fit_size, mix, reset_icon, text,
+    text_aligned, text_width, tile_color,
 };
 use crate::render::SIZE;
 use crate::theme::{Rgb, Theme};
 use records::{Agent, Limit, Records, Resets, nearly_spent, short_duration};
 
-const MARGIN: f32 = 24.0;
-const RIGHT: f32 = SIZE as f32 - MARGIN;
-/// Where the lines below the hero start, and how much room they have
-/// before the bottom edge (kept clear for the rotation bar).
-const LINES_Y: f32 = 222.0;
-const LINES_END: f32 = 462.0;
-const LINE_H: f32 = 52.0;
-const DIVIDER_H: f32 = 22.0;
-const LINE_SIZE: f32 = 30.0;
-/// Column edges of a line: label from the margin, percentage ending at
-/// `PCT_X`, the bar from `BAR_X` to `BAR_END`, the time left ending at the
-/// right margin.
-const PCT_X: f32 = 220.0;
-const BAR_X: f32 = 236.0;
-const BAR_END: f32 = 334.0;
-/// Pace marker positions are rounded to this many steps across the hero
+const RIGHT: f32 = SIZE as f32 - EDGE;
+/// Between a tile's edge and what's in it.
+const PAD: f32 = 18.0;
+/// The most lines under the hero, how tall each is when there are that
+/// many, and how much taller for each one fewer, up to a point.
+const MAX_LINES: usize = 4;
+const LINE_H: f32 = 48.0;
+const LINE_GROW: f32 = 9.0;
+const LINE_MAX_H: f32 = 66.0;
+/// Between two lines, and between the hero's own and the other agents'.
+const LINE_GAP: f32 = 7.0;
+const LINE_SIZE: f32 = 32.0;
+/// Where a line's percentage ends.
+const PCT_X: f32 = 262.0;
+const NAME_SIZE: f32 = 34.0;
+/// The hero's percentage at its largest, and the time beside it.
+const HERO_SIZE: f32 = 190.0;
+const LEFT_SIZE: f32 = 44.0;
+/// Pace marker positions are rounded to this many steps across the hero's
 /// bar, so it's redrawn when the marker visibly moves rather than every tick.
 const PACE_STEPS: f32 = 400.0;
 /// The plan's type beside the hero's name.
-const PLAN_SIZE: f32 = 28.0;
+const PLAN_SIZE: f32 = 30.0;
 /// The reset badge after a line's label: the sign's center this far past
 /// the label, the count this far past the sign's center, in this size.
 const BADGE_GAP: f32 = 20.0;
@@ -159,7 +164,7 @@ impl Screen for Usage {
                 28.0,
                 mid,
                 mid + 40.0,
-                theme.muted,
+                caption_color(theme),
             );
             text(
                 px,
@@ -168,38 +173,42 @@ impl Screen for Usage {
                 28.0,
                 mid,
                 mid + 76.0,
-                theme.muted,
+                caption_color(theme),
             );
             return;
         }
 
-        let mut y = LINES_Y;
+        // The lines stand on the bottom edge and the hero takes what's left.
+        // With no hero they start from the top.
+        let lines = c.details.len() + c.others.len();
+        let line_h = line_height(lines);
+        let split = !c.details.is_empty() && !c.others.is_empty();
+        let gaps = lines.saturating_sub(1) as f32 * LINE_GAP;
+        let height = lines as f32 * line_h + gaps + if split { GAP - LINE_GAP } else { 0.0 };
+        let mut y = EDGE;
         if let Some(hero) = &c.hero {
-            draw_hero(px, theme, hero);
-        } else {
-            y = MARGIN + 10.0;
+            let room = if lines > 0 { height + GAP } else { 0.0 };
+            draw_hero(px, theme, hero, FLOOR - EDGE - room);
+            y = FLOOR - height;
         }
         for line in &c.details {
-            draw_line(px, theme, line, y);
-            y += LINE_H;
+            draw_line(px, theme, line, y, line_h);
+            y += line_h + LINE_GAP;
         }
-        if !c.details.is_empty() && !c.others.is_empty() {
-            rounded_rect(
-                px,
-                MARGIN,
-                y + DIVIDER_H / 2.0 - 12.0,
-                RIGHT - MARGIN,
-                2.0,
-                1.0,
-                theme.surface,
-            );
-            y += DIVIDER_H;
+        if split {
+            y += GAP - LINE_GAP;
         }
         for line in &c.others {
-            draw_line(px, theme, line, y);
-            y += LINE_H;
+            draw_line(px, theme, line, y, line_h);
+            y += line_h + LINE_GAP;
         }
     }
+}
+
+/// How tall each of `lines` lines is.
+fn line_height(lines: usize) -> f32 {
+    let spare = MAX_LINES.saturating_sub(lines) as f32;
+    (LINE_H + spare * LINE_GROW).min(LINE_MAX_H)
 }
 
 /// Where an agent stands in the ranking.
@@ -404,27 +413,18 @@ fn compact_label(label: &str) -> String {
     label.chars().take(7).collect()
 }
 
-/// Drops lines from the bottom until they fit above the bottom edge,
+/// Drops lines from the bottom until there are at most `MAX_LINES`,
 /// keeping nearly spent ones (they're why the screen took over) and the
 /// hero's free resets: first the hero's details, then the other agents.
 fn fit(mut c: Content) -> Content {
-    let height = |c: &Content| {
-        let divider = !c.details.is_empty() && !c.others.is_empty();
-        (c.details.len() + c.others.len()) as f32 * LINE_H + if divider { DIVIDER_H } else { 0.0 }
-    };
-    let start = if c.hero.is_some() {
-        LINES_Y
-    } else {
-        MARGIN + 10.0
-    };
-    while start + height(&c) > LINES_END + 8.0 {
+    while c.details.len() + c.others.len() > MAX_LINES {
         let quiet = |lines: &Vec<Line>| lines.iter().rposition(|l| !l.keep);
         if let Some(i) = quiet(&c.details) {
             c.details.remove(i);
         } else if let Some(i) = quiet(&c.others) {
             c.others.remove(i);
-        } else if c.others.pop().is_none() && c.details.pop().is_none() {
-            break;
+        } else if c.others.pop().is_none() {
+            c.details.pop();
         }
     }
     c
@@ -438,62 +438,40 @@ fn level_color(theme: &Theme, percent: u32) -> Rgb {
     }
 }
 
-fn draw_hero(px: &mut Pixmap, theme: &Theme, h: &Hero) {
+/// The most used agent, in a tile `height` tall from the top edge.
+fn draw_hero(px: &mut Pixmap, theme: &Theme, h: &Hero, height: f32) {
     let stale = h.stale.is_some();
+    let base = tile_color(theme);
     let level = if stale {
-        theme.muted
+        mix(base, theme.foreground, 0.3)
     } else {
         level_color(theme, h.percent)
     };
-    text_aligned(
-        px,
-        &theme.font,
-        &h.name,
-        32.0,
-        MARGIN,
-        52.0,
-        if stale { theme.muted } else { theme.accent },
-        Align::Left,
-    );
-    text_aligned(
-        px,
-        &theme.font,
-        &h.label,
-        28.0,
-        RIGHT,
-        52.0,
-        theme.muted,
-        Align::Right,
-    );
+    let quiet = caption_color(theme);
+    let tile = Tile::new(px, EDGE, EDGE, RIGHT - EDGE, height, base);
+    let (left, right) = (EDGE + PAD, RIGHT - PAD);
+
+    let name_y = EDGE + 40.0;
+    let name_color = if stale { quiet } else { theme.accent };
+    let mut put = |s: &str, size, x, baseline, color, align| {
+        text_aligned(px, &theme.font, s, size, x, baseline, color, align);
+    };
+    put(&h.name, NAME_SIZE, left, name_y, name_color, Align::Left);
+    put(&h.label, PLAN_SIZE, right, name_y, quiet, Align::Right);
     // The plan follows the name, cut short before it runs into the label.
     if let Some(plan) = &h.plan {
-        let x = MARGIN + text_width(&theme.font, &h.name, 32.0) + 14.0;
-        let room = RIGHT - text_width(&theme.font, &h.label, 28.0) - 20.0 - x;
-        let plan = crate::draw::ellipsize(&theme.font, plan, PLAN_SIZE, room);
+        let x = left + text_width(&theme.font, &h.name, NAME_SIZE) + 14.0;
+        let room = right - text_width(&theme.font, &h.label, PLAN_SIZE) - 20.0 - x;
+        let plan = ellipsize(&theme.font, plan, PLAN_SIZE, room);
         if room > 0.0 && plan != "…" {
-            text_aligned(
-                px,
-                &theme.font,
-                &plan,
-                PLAN_SIZE,
-                x,
-                52.0,
-                theme.foreground,
-                Align::Left,
-            );
+            put(&plan, PLAN_SIZE, x, name_y, theme.foreground, Align::Left);
         }
     }
 
-    text_aligned(
-        px,
-        &theme.font,
-        &format!("{}%", h.percent),
-        104.0,
-        MARGIN - 4.0,
-        150.0,
-        level,
-        Align::Left,
-    );
+    // The bar runs along the bottom of the tile, edge to edge.
+    let bar_h = (height * 0.15).clamp(28.0, 56.0);
+    let bar_y = EDGE + height - bar_h;
+
     // The time left, or the record's age when it can't be trusted.
     let (caption, value, color) = match &h.stale {
         Some(note) => match note.strip_prefix("Updated ") {
@@ -503,68 +481,58 @@ fn draw_hero(px: &mut Pixmap, theme: &Theme, h: &Hero) {
         None if h.left == "Reset" => ("window", "reset".into(), theme.foreground),
         None => ("resets in", h.left.clone(), theme.foreground),
     };
+    let beside = if value.is_empty() {
+        0.0
+    } else {
+        text_width(&theme.font, &value, LEFT_SIZE).max(text_width(&theme.font, caption, 28.0))
+    };
+    // As large as the room beside the time and above the bar allows, and
+    // centered in that height. Digits are about 0.56 of their size tall.
+    let percent = format!("{}%", h.percent);
+    let (top, room) = (name_y + 8.0, bar_y - name_y - 8.0);
+    let largest = HERO_SIZE.min((room - 34.0) / 0.56);
+    let size = fit_size(&theme.font, &percent, largest, right - left - beside - 20.0);
+    let baseline = top + (room + size * 0.56) / 2.0;
+    put(
+        &percent,
+        size,
+        left - size * 0.03,
+        baseline,
+        if stale { quiet } else { level },
+        Align::Left,
+    );
     if !value.is_empty() {
-        text_aligned(
-            px,
-            &theme.font,
-            caption,
-            24.0,
-            RIGHT,
-            104.0,
-            theme.muted,
-            Align::Right,
-        );
-        text_aligned(
-            px,
-            &theme.font,
-            &value,
-            38.0,
-            RIGHT,
-            148.0,
-            color,
-            Align::Right,
-        );
+        put(&value, LEFT_SIZE, right, baseline, color, Align::Right);
+        put(caption, 28.0, right, baseline - 42.0, quiet, Align::Right);
     }
 
-    let (bar_y, bar_h, w) = (168.0, 26.0, RIGHT - MARGIN);
-    bar(
-        px,
-        MARGIN,
-        bar_y,
-        w,
-        bar_h,
-        h.percent as f32 / 100.0,
-        mix(theme.background, level, 0.45),
-        level,
-        theme.surface,
-    );
+    let track = mix(base, theme.foreground, 0.1);
+    let w = RIGHT - EDGE;
+    tile.fill(px, EDGE, bar_y, w, bar_h, track);
+    let used = (h.percent as f32 / 100.0).min(1.0) * w;
+    tile.fill(px, EDGE, bar_y, used, bar_h, level);
     if let Some(pace) = h.pace.filter(|_| !stale) {
         // Where an even spend across the window would be by now.
-        let x = MARGIN + pace.min(PACE_STEPS as u32) as f32 / PACE_STEPS * w;
-        rounded_rect(
-            px,
-            x - 4.5,
-            bar_y - 7.0,
-            9.0,
-            bar_h + 14.0,
-            4.5,
-            theme.background,
-        );
-        rounded_rect(
-            px,
-            x - 2.0,
-            bar_y - 5.0,
-            4.0,
-            bar_h + 10.0,
-            2.0,
-            theme.foreground,
-        );
+        let x = EDGE + pace.min(PACE_STEPS as u32) as f32 / PACE_STEPS * w;
+        tile.fill(px, x - 6.0, bar_y, 12.0, bar_h, base);
+        tile.fill(px, x - 2.5, bar_y, 5.0, bar_h, theme.foreground);
     }
 }
 
-fn draw_line(px: &mut Pixmap, theme: &Theme, l: &Line, y: f32) {
-    let baseline = y + 34.0;
-    let label_color = if l.dim { theme.muted } else { theme.foreground };
+fn draw_line(px: &mut Pixmap, theme: &Theme, l: &Line, y: f32, height: f32) {
+    let base = tile_color(theme);
+    let quiet = caption_color(theme);
+    let tile = Tile::new(px, EDGE, y, RIGHT - EDGE, height, base);
+    let level = l.percent.filter(|_| !l.dim).map(|p| level_color(theme, p));
+    if let Some(percent) = l.percent {
+        let used = (percent as f32 / 100.0).min(1.0) * tile.w;
+        let color = mix(base, level.unwrap_or(quiet), 0.3);
+        tile.fill(px, tile.x, y, used, height, color);
+    }
+
+    let (left, right) = (EDGE + PAD, RIGHT - PAD);
+    let baseline = y + height / 2.0 + LINE_SIZE * 0.28;
+    let label_color = if l.dim { quiet } else { theme.foreground };
     // A reset sign and the count of free resets follow the name, which is
     // cut short if that's what it takes to end them before the percentage.
     let badge = l.resets.map(|n| {
@@ -574,86 +542,36 @@ fn draw_line(px: &mut Pixmap, theme: &Theme, l: &Line, y: f32) {
     });
     let label_end = match l.percent {
         Some(p) => PCT_X - text_width(&theme.font, &format!("{p}%"), LINE_SIZE) - 10.0,
-        None => RIGHT,
+        None => right,
     } - badge.as_ref().map_or(0.0, |(_, w)| *w);
-    let label = crate::draw::ellipsize(&theme.font, &l.label, LINE_SIZE, label_end - MARGIN);
-    text_aligned(
-        px,
-        &theme.font,
-        &label,
-        LINE_SIZE,
-        MARGIN,
-        baseline,
-        label_color,
-        Align::Left,
-    );
+    let label = ellipsize(&theme.font, &l.label, LINE_SIZE, label_end - left);
+    let label_w = text_width(&theme.font, &label, LINE_SIZE);
+    if badge.is_some() {
+        let x = left + label_w + BADGE_GAP;
+        let color = if l.dim { quiet } else { theme.accent };
+        reset_icon(px, x, baseline - 9.0, 8.0, 3.0, color);
+    }
+    let mut put = |s: &str, size, x, color, align| {
+        text_aligned(px, &theme.font, s, size, x, baseline, color, align);
+    };
+    put(&label, LINE_SIZE, left, label_color, Align::Left);
     if let Some((count, _)) = badge {
-        let color = if l.dim { theme.muted } else { theme.accent };
-        let x = MARGIN + text_width(&theme.font, &label, LINE_SIZE) + BADGE_GAP;
-        reset_icon(px, x, baseline - 10.0, 8.0, 3.0, color);
-        text_aligned(
-            px,
-            &theme.font,
-            &count,
-            BADGE_SIZE,
-            x + BADGE_COUNT_X,
-            baseline,
-            color,
-            Align::Left,
-        );
+        let x = left + label_w + BADGE_GAP + BADGE_COUNT_X;
+        let color = if l.dim { quiet } else { theme.accent };
+        put(&count, BADGE_SIZE, x, color, Align::Left);
     }
     let Some(percent) = l.percent else {
         // A note in the room the label leaves.
-        let room = RIGHT - (MARGIN + text_width(&theme.font, &label, LINE_SIZE) + 16.0);
-        text_aligned(
-            px,
-            &theme.font,
-            &crate::draw::ellipsize(&theme.font, &l.left, 24.0, room),
-            24.0,
-            RIGHT,
-            baseline,
-            label_color,
-            Align::Right,
-        );
+        let room = right - (left + label_w + 16.0);
+        let note = ellipsize(&theme.font, &l.left, 26.0, room);
+        put(&note, 26.0, right, label_color, Align::Right);
         return;
     };
-    let level = if l.dim {
-        theme.muted
-    } else {
-        level_color(theme, percent)
-    };
-    text_aligned(
-        px,
-        &theme.font,
-        &format!("{percent}%"),
-        LINE_SIZE,
-        PCT_X,
-        baseline,
-        level,
-        Align::Right,
-    );
-    let bar_h = 12.0;
-    bar(
-        px,
-        BAR_X,
-        baseline - 10.0 - bar_h / 2.0,
-        BAR_END - BAR_X,
-        bar_h,
-        percent as f32 / 100.0,
-        mix(theme.background, level, 0.45),
-        level,
-        theme.surface,
-    );
-    text_aligned(
-        px,
-        &theme.font,
-        &l.left,
-        LINE_SIZE,
-        RIGHT,
-        baseline,
-        if l.dim { theme.muted } else { theme.foreground },
-        Align::Right,
-    );
+    let percent = format!("{percent}%");
+    // Lifted, to stand out from a fill in the same color.
+    let color = level.map_or(quiet, |c| mix(c, theme.foreground, 0.45));
+    put(&percent, LINE_SIZE, PCT_X, color, Align::Right);
+    put(&l.left, LINE_SIZE, right, label_color, Align::Right);
 }
 
 #[cfg(test)]
