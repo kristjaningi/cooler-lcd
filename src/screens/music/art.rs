@@ -82,8 +82,7 @@ fn fetch(url: &str) -> Result<Vec<u8>> {
             .user_agent(concat!("cooler-lcd/", env!("CARGO_PKG_VERSION")))
             .build()
             .into();
-        let mut bytes = Vec::new();
-        agent
+        return agent
             .get(url)
             // Some CDNs serve WebP unless asked for something else.
             .header("Accept", "image/jpeg, image/png")
@@ -91,14 +90,11 @@ fn fetch(url: &str) -> Result<Vec<u8>> {
             .with_context(|| format!("fetching {url}"))?
             .body_mut()
             .with_config()
-            // What's downloaded, which may be compressed...
+            // Counts what a compressed response expands to (since ureq
+            // 3.5.2, hence the minimum in Cargo.toml).
             .limit(MAX_BYTES)
-            .reader()
-            // ...and what that expands to, which the limit doesn't count.
-            .take(MAX_BYTES + 1)
-            .read_to_end(&mut bytes)?;
-        ensure!(bytes.len() as u64 <= MAX_BYTES, "art at {url} is too big");
-        return Ok(bytes);
+            .read_to_vec()
+            .with_context(|| format!("reading {url}"));
     }
     bail!("art at {url:?}, which isn't a file, data or web URL")
 }
@@ -370,7 +366,13 @@ mod tests {
         // Its size, so a failure doesn't print the bytes.
         let fetched = fetch(&url).map(|bytes| bytes.len());
         let refused = fetched.expect_err("art over the cap");
-        assert!(refused.to_string().contains("too big"), "{refused:#}");
+        assert!(
+            matches!(
+                refused.downcast_ref(),
+                Some(ureq::Error::BodyExceedsLimit(MAX_BYTES))
+            ),
+            "{refused:#}"
+        );
     }
 
     #[test]
