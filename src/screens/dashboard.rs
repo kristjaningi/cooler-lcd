@@ -10,7 +10,7 @@ use tiny_skia::Pixmap;
 use super::Screen;
 use super::sensors::{HISTORY, Readings, Sample, Sensors};
 use crate::clock::Stamp;
-use crate::draw::{Align, arc, fill, mix, rounded_rect, sparkline, text, text_aligned};
+use crate::draw::{Align, arc, fill, mix, rounded_rect, sparkline, text, text_aligned, text_width};
 use crate::render::SIZE;
 use crate::theme::{Rgb, Theme};
 
@@ -33,6 +33,12 @@ const RING_SWEEP: f32 = 270.0;
 const MAX_TEMP: f32 = 100.0;
 const CHART_Y: f32 = 352.0;
 const CHART_H: f32 = 106.0;
+/// The gauges' names and loads, and the readings above the chart.
+const CAPTION_SIZE: f32 = 28.0;
+/// The time the chart spans, there to be found rather than noticed.
+const SPAN_SIZE: f32 = 24.0;
+/// Between a reading's name and its value.
+const CAPTION_GAP: f32 = 12.0;
 /// Chart points per history, so it's redrawn when a line visibly moves.
 const CHART_STEPS: usize = 60;
 
@@ -201,7 +207,15 @@ fn ring(
         );
     }
 
-    text(px, &theme.font, label, 22.0, cx, cy - 22.0, theme.muted);
+    text(
+        px,
+        &theme.font,
+        label,
+        CAPTION_SIZE,
+        cx,
+        cy - 20.0,
+        theme.muted,
+    );
     let (value, value_color) = match temp {
         Some(t) => (format!("{t}°"), temp_color(theme, t)),
         None => ("--".into(), theme.muted),
@@ -220,7 +234,7 @@ fn ring(
         px,
         &theme.font,
         &load,
-        28.0,
+        CAPTION_SIZE,
         cx,
         cy + RING_R + 6.0,
         load_color,
@@ -252,14 +266,15 @@ fn draw_chart(px: &mut Pixmap, theme: &Theme, c: &Content, colors: [Rgb; 2]) {
     let (x, w) = (MARGIN, SIZE as f32 - 2.0 * MARGIN);
     rounded_rect(px, x, CHART_Y, w, CHART_H, 18.0, theme.surface);
 
-    let caption_y = CHART_Y + 32.0;
+    let caption_y = CHART_Y + 34.0;
+    let width = |s: &str| text_width(&theme.font, s, CAPTION_SIZE);
     let pad = 18.0;
     let mem = c.mem.map_or("--".into(), |m| format!("{m}%"));
     text_aligned(
         px,
         &theme.font,
         "RAM",
-        22.0,
+        CAPTION_SIZE,
         x + pad,
         caption_y,
         theme.muted,
@@ -269,8 +284,8 @@ fn draw_chart(px: &mut Pixmap, theme: &Theme, c: &Content, colors: [Rgb; 2]) {
         px,
         &theme.font,
         &mem,
-        22.0,
-        x + pad + 52.0,
+        CAPTION_SIZE,
+        x + pad + width("RAM") + CAPTION_GAP,
         caption_y,
         theme.foreground,
         Align::Left,
@@ -280,7 +295,7 @@ fn draw_chart(px: &mut Pixmap, theme: &Theme, c: &Content, colors: [Rgb; 2]) {
         px,
         &theme.font,
         &power,
-        22.0,
+        CAPTION_SIZE,
         x + w - pad,
         caption_y,
         theme.foreground,
@@ -290,8 +305,8 @@ fn draw_chart(px: &mut Pixmap, theme: &Theme, c: &Content, colors: [Rgb; 2]) {
         px,
         &theme.font,
         "GPU",
-        22.0,
-        x + w - pad - 14.0 - 13.2 * power.chars().count() as f32,
+        CAPTION_SIZE,
+        x + w - pad - width(&power) - CAPTION_GAP,
         caption_y,
         theme.muted,
         Align::Right,
@@ -300,9 +315,9 @@ fn draw_chart(px: &mut Pixmap, theme: &Theme, c: &Content, colors: [Rgb; 2]) {
         px,
         &theme.font,
         "10 MIN",
-        18.0,
+        SPAN_SIZE,
         x + w / 2.0,
-        caption_y - 2.0,
+        caption_y - 1.0,
         mix(theme.surface, theme.muted, 0.7),
     );
 
@@ -314,7 +329,7 @@ fn draw_chart(px: &mut Pixmap, theme: &Theme, c: &Content, colors: [Rgb; 2]) {
     }
     let mid = (lo + hi) as f32 / 2.0;
     let span = ((hi - lo) as f32).max(10.0) + 4.0;
-    let (top, floor) = (caption_y + 12.0, CHART_Y + CHART_H - 10.0);
+    let (top, floor) = (caption_y + 10.0, CHART_Y + CHART_H - 10.0);
     let (left, right) = (x + pad, x + w - pad);
     for (series, color) in c.chart.iter().zip(colors) {
         let points: Vec<(f32, f32)> = series
