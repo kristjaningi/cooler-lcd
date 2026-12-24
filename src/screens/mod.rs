@@ -53,11 +53,11 @@ pub trait Screen {
 
     /// Every condition worth taking over the panel for right now, each as a
     /// short text that stays the same for as long as the condition lasts.
-    /// Asked about once a second while the carousel is showing (not while
-    /// away or timing, and not with a single screen), whether or not this
-    /// screen is the visible one, so keep it cheap. A condition the carousel
-    /// hasn't seen in a while brings this screen to the front for one
-    /// rotation; one that lasts, or flickers on and off, doesn't again.
+    /// Asked about once a second while someone's at the desktop (and there
+    /// is more than one screen), whether or not this screen is the visible
+    /// one, so keep it cheap. A condition the carousel hasn't seen in a
+    /// while brings this screen to the front for one rotation; one that
+    /// lasts, or flickers on and off, doesn't again.
     fn alerts(&mut self, _now: DateTime<Local>) -> Vec<String> {
         Vec::new()
     }

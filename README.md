@@ -196,9 +196,9 @@ the file once the service accepts it.
   90% of a current plan limit. Radar flags emergency squawks and Icelandair
   approaches when it has recent traffic data. Simultaneous alerts take
   turns. A condition must go unseen for ten minutes to trigger again.
-- **Timers** pause rotation and alerts. Messages and images can cover a
-  timer. `next` dismisses the overlay while the timer keeps counting.
-  When the timer expires, it clears the overlay.
+- **Timers** pause rotation and hold new alerts until they end. Messages
+  and images can cover a timer. `next` dismisses the overlay while the
+  timer keeps counting. When the timer expires, it clears the overlay.
 - **Away mode** shows a dim clock when Hyprland locks or all monitors turn
   off. Timed messages, timed images and running timers remain visible.
   Held content and expired timers wait behind the clock. You can dismiss

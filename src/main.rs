@@ -651,16 +651,16 @@ impl Carousel {
     /// Moves to a screen with a new alert, else to the next screen when the
     /// current one's time is up. Returns true on a switch.
     fn advance(&mut self, log: &mut Log) -> bool {
-        if self.flash.is_some() {
-            // Alerts under pushed content are still noticed, and take
-            // their turn once it's down.
-            if self.screens.len() >= 2 && self.timer.is_none() {
+        if self.flash.is_some() || self.timer.is_some() {
+            // Alerts under a timer or pushed content are still noticed.
+            // New ones take their turn once it's down; those that had
+            // theirs stay seen, however long that takes.
+            if self.screens.len() >= 2 {
                 self.check_alerts();
             }
             return self.expire_flash();
         }
-        // The rotation, takeovers included, waits for the timer.
-        if self.screens.len() < 2 || self.timer.is_some() {
+        if self.screens.len() < 2 {
             return false;
         }
         self.check_alerts();
@@ -1906,5 +1906,28 @@ mod tests {
         c.command(Command::On("radar".into())).unwrap();
         assert_eq!(c.on, [true, true, true]);
         assert_eq!(c.index, 1);
+    }
+
+    #[test]
+    fn an_alert_that_lasts_through_a_timer_doesnt_take_over_again() {
+        let (mut c, alerts) = carousel(3);
+        alerts[1].borrow_mut().push("hot".into());
+        assert!(tick(&mut c));
+        assert_eq!(c.index, 1);
+        c.command(Command::Timer(Duration::from_secs(1500)))
+            .unwrap();
+        // Nearly forgotten when the timer started; seen again under it.
+        let now = Stamp::now();
+        let before = now.checked_sub(Duration::from_millis(1)).unwrap_or(now);
+        c.seen[1].insert("hot".into(), before);
+        assert!(!tick(&mut c), "the timer holds the panel");
+        assert!(c.seen[1]["hot"] > before);
+        // One that comes up meanwhile waits, and is the only one to show.
+        alerts[2].borrow_mut().push("new".into());
+        assert!(!tick(&mut c));
+        c.command(Command::TimerStop).unwrap();
+        assert!(tick(&mut c));
+        assert_eq!(c.index, 2);
+        assert!(c.pending.is_empty());
     }
 }
